@@ -2,7 +2,7 @@
 
 Avish Santhosh, final-round take-home, 9 December 2026.
 
-The code is written as patches against the two repositories in the assignment, so every change can be read as a diff against the exact commit it was made on.
+Update 2 is written as patches against the two repositories in the assignment, so every change can be read as a diff against the exact commit it was made on. Update 3 (J1) is a small standalone Python package.
 
 | Repo | Base commit |
 |---|---|
@@ -18,8 +18,14 @@ update-2/
   patches/agentic-platform/     1 commit: P2
   code/                         the NEW files from those patches, for reading on GitHub
                                 (changes to existing files are only in the patches)
+update-3/
+  ANSWERS.md                    J1 (with code), J3
+  j1/depsched/naive.py          the AI's J1 design, as written (scan all tasks every minute)
+  j1/depsched/fixed.py          what I would change, following ABCA's orchestration executor
+  j1/tests/test_j1.py           the three tests; the AI design must fail them, the fixed one must pass
 scripts/
-  apply-and-test.sh             clone both repos at the base commits, apply the patches, run the tests
+  apply-and-test.sh             Update 2: clone both repos at the base commits, apply the patches, run the tests
+  run-update-3.sh               Update 3: run the J1 tests (Python only)
 ```
 
 ## Run it
@@ -40,8 +46,11 @@ Result on a fresh clone (9 Dec 2026):
 
 Also checked, not in the script (slow): ABCA `test/stacks/agent.test.ts` and `test/stacks/microvm-managed-image-nag.test.ts` pass; `tsc` typecheck and eslint are clean on the changed files; the platform's full unit suite has the same 9 failures and 4 collection errors before and after the patch (163 → 190 passing).
 
+Update 3 (`./scripts/run-update-3.sh`, Python 3.11+, DynamoDB is moto): 10 passed, 10 xfailed (the AI design is expected to fail each test; strict, so the run goes red if it ever passes).
+
 ## Summary
 
 - **E1**: `POST /v1/task-graphs` connects an API to ABCA's existing dependency executor (`declarativeGraphSource` had no caller). B starts from A's branch; a failed A skips B; a cycle is rejected; replays and racing reconcilers start B once.
 - **E4**: records the facts each metric needs at the step that knows them (who committed on the PR, first-PR time, token totals), and computes the four numbers in one pure function with explicit rules against double counting.
 - **P2**: one trace id from the chat request through the gateways, the model call and the tools; model input and output recorded (hashed in logs, stored separately); a replay that re-sends the exact recorded input and never runs tools.
+- **J1**: three tests for "scan all tasks every minute and start any whose dependencies are COMPLETED": two overlapping runs start B once; B starts only when A finished the way B needs (and is skipped, with a reason, when A failed); one run reads only waiting tasks. The AI design fails all three; the fixed version passes.
