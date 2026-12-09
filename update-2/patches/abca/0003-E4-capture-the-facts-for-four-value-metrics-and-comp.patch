@@ -1,0 +1,885 @@
+From bc10d970e325ee06787845a2a8e327998aee36ba Mon Sep 17 00:00:00 2001
+From: Avish Santhosh <127723689+RiverburnCruiser@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 06:54:41 +0000
+Subject: [PATCH 3/3] E4: capture the facts for four value metrics and compute
+ them
+
+- PR sweep reads commit authors: pr_human_commits (merge commits excluded,
+  unknown kept apart from zero).
+- Agent stamps pr_opened_at once (if_not_exists) at the pr_created milestone.
+- Agent persists token totals with the terminal status (they were in the
+  result dict but dropped by write_terminal).
+- value-metrics.ts: untouched merge share, cost per merged PR (per PR and
+  fleet), tokens per user/agent per ISO week, submit to first PR; one count
+  per PR key and per task id; submit-week cohorts with a maturity window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Mm3XtHkQ2uDFvbZta3vwEC
+---
+ agent/src/pipeline.py                         |   2 +
+ agent/src/task_state.py                       |  53 ++++
+ agent/tests/test_task_state.py                |  71 +++++
+ cdk/src/handlers/shared/pr-outcome.ts         |  56 +++-
+ cdk/src/handlers/shared/types.ts              |  13 +
+ cdk/src/handlers/shared/value-metrics.ts      | 252 ++++++++++++++++++
+ .../emulator/pr-outcome-sweep.emulator.ts     |   2 +
+ .../handlers/shared/pr-human-commits.test.ts  |  92 +++++++
+ cdk/test/handlers/shared/pr-outcome.test.ts   |   4 +
+ .../handlers/shared/value-metrics.test.ts     | 137 ++++++++++
+ 10 files changed, 679 insertions(+), 3 deletions(-)
+ create mode 100644 cdk/src/handlers/shared/value-metrics.ts
+ create mode 100644 cdk/test/handlers/shared/pr-human-commits.test.ts
+ create mode 100644 cdk/test/handlers/shared/value-metrics.test.ts
+
+diff --git a/agent/src/pipeline.py b/agent/src/pipeline.py
+index d5f0df35..5a6f6f39 100644
+--- a/agent/src/pipeline.py
++++ b/agent/src/pipeline.py
+@@ -1721,6 +1721,8 @@ def run_task(  # noqa: C901 -- 53 when the ceiling of 15 was set; must not grow
+                     post_span.set_attribute("pr.url", pr_url or "")
+             if pr_url:
+                 progress.write_agent_milestone("pr_created", pr_url)
++                # E4: first-PR time for "submit to first PR" (set once).
++                task_state.write_pr_opened(config.task_id)
+                 # Move the Jira card In Progress → In Review now that a PR is
+                 # open (issue #572) — but ONLY when the build passed. ensure_pr
+                 # deliberately opens a PR even on a FAILED build (so the human
+diff --git a/agent/src/task_state.py b/agent/src/task_state.py
+index 589b53f2..cbd4af4e 100644
+--- a/agent/src/task_state.py
++++ b/agent/src/task_state.py
+@@ -218,6 +218,56 @@ def write_running(task_id: str) -> None:
+         log("WARN", f"[task_state] write_running failed (best-effort): {type(e).__name__}: {e}")
+ 
+ 
++# E4: token totals persisted with the terminal status (the agent already puts
++# them in the result dict, pipeline._agent_result_fields, but they were dropped
++# here). Stored as numbers so weekly rollups can sum them.
++_TOKEN_FIELDS = (
++    "input_tokens",
++    "output_tokens",
++    "cache_read_input_tokens",
++    "cache_creation_input_tokens",
++)
++
++
++def _token_updates(result: dict) -> tuple[list[str], dict[str, int]]:
++    """SET clauses and values for the token totals present in ``result``.
++
++    A helper so write_terminal's complexity does not grow (its noqa ceiling).
++    Negative or non-integer values are skipped rather than stored.
++    """
++    parts: list[str] = []
++    values: dict[str, int] = {}
++    for i, field in enumerate(_TOKEN_FIELDS):
++        value = result.get(field)
++        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
++            continue
++        parts.append(f"{field} = :tok{i}")
++        values[f":tok{i}"] = value
++    return parts, values
++
++
++def write_pr_opened(task_id: str) -> None:
++    """E4: stamp when the task first opened a pull request.
++
++    ``if_not_exists`` makes the first PR win: a later ensure_pr on the same
++    task (or a retry of this call) never moves the time, so "submit to first
++    PR" (pr_opened_at - created_at) is stable. Best-effort, like the other
++    writers here: a failure is logged and the task goes on.
++    """
++    try:
++        table = _get_table()
++        if table is None:
++            return
++        table.update_item(
++            Key={"task_id": task_id},
++            UpdateExpression="SET pr_opened_at = if_not_exists(pr_opened_at, :t)",
++            ConditionExpression="attribute_exists(task_id)",
++            ExpressionAttributeValues={":t": _now_iso()},
++        )
++    except Exception as e:
++        log("WARN", f"[task_state] write_pr_opened failed (best-effort): {type(e).__name__}: {e}")
++
++
+ def write_terminal(task_id: str, status: str, result: dict | None = None) -> None:  # noqa: C901 -- 24 when the ceiling of 15 was set; must not grow
+     """Transition a task to a terminal state (COMPLETED or FAILED).
+ 
+@@ -333,6 +383,9 @@ def write_terminal(task_id: str, status: str, result: dict | None = None) -> Non
+             if result.get("artifact_uri"):
+                 update_parts.append("artifact_uri = :au")
+                 expr_values[":au"] = result["artifact_uri"]
++            token_parts, token_values = _token_updates(result)
++            update_parts.extend(token_parts)
++            expr_values.update(token_values)
+ 
+         table.update_item(
+             Key={"task_id": task_id},
+diff --git a/agent/tests/test_task_state.py b/agent/tests/test_task_state.py
+index 32e70383..d23b4790 100644
+--- a/agent/tests/test_task_state.py
++++ b/agent/tests/test_task_state.py
+@@ -1202,3 +1202,74 @@ class TestCancellationHelpers:
+ 
+     def test_extract_cancellation_reasons_none_on_plain_exception(self):
+         assert task_state._extract_cancellation_reasons(RuntimeError()) == []
++
++
++class TestE4TokenTotalsAndPrOpenedAt:
++    """E4 (take-home): tokens per user/agent/week and time to first PR need
++    these two facts on the TaskRecord."""
++
++    @staticmethod
++    def _capture(monkeypatch) -> list[dict]:
++        calls: list[dict] = []
++
++        class _FakeTable:
++            def update_item(self, **kwargs):
++                calls.append(kwargs)
++
++        monkeypatch.setattr(task_state, "_get_table", lambda: _FakeTable())
++        return calls
++
++    def test_terminal_write_persists_token_totals_as_numbers(self, monkeypatch):
++        calls = self._capture(monkeypatch)
++        task_state.write_terminal(
++            "t-tok",
++            "COMPLETED",
++            {
++                "cost_usd": 1.25,
++                "input_tokens": 1200,
++                "output_tokens": 340,
++                "cache_read_input_tokens": 9000,
++                "cache_creation_input_tokens": 0,
++            },
++        )
++        expr = calls[0]["UpdateExpression"]
++        values = calls[0]["ExpressionAttributeValues"]
++        written = {
++            clause.split(" = ")[0]: values[clause.split(" = ")[1]]
++            for clause in expr.removeprefix("SET ").split(", ")
++            if clause.endswith(tuple(f":tok{i}" for i in range(4)))
++        }
++        assert written == {
++            "input_tokens": 1200,
++            "output_tokens": 340,
++            "cache_read_input_tokens": 9000,
++            "cache_creation_input_tokens": 0,
++        }
++        # Unchanged: cost stays a string, as before.
++        assert values[":cost"] == "1.25"
++
++    def test_missing_or_bad_token_values_are_not_written(self, monkeypatch):
++        calls = self._capture(monkeypatch)
++        task_state.write_terminal(
++            "t-tok2",
++            "FAILED",
++            {"input_tokens": None, "output_tokens": -1, "cache_read_input_tokens": True},
++        )
++        assert "_tokens" not in calls[0]["UpdateExpression"]
++
++    def test_pr_opened_at_is_set_once(self, monkeypatch):
++        calls = self._capture(monkeypatch)
++        task_state.write_pr_opened("t-pr")
++        call = calls[0]
++        assert call["Key"] == {"task_id": "t-pr"}
++        assert call["UpdateExpression"] == "SET pr_opened_at = if_not_exists(pr_opened_at, :t)"
++        assert call["ConditionExpression"] == "attribute_exists(task_id)"
++        assert call["ExpressionAttributeValues"][":t"].endswith("Z")
++
++    def test_pr_opened_at_failure_does_not_raise(self, monkeypatch):
++        class _Boom:
++            def update_item(self, **kwargs):
++                raise RuntimeError("throttled")
++
++        monkeypatch.setattr(task_state, "_get_table", lambda: _Boom())
++        task_state.write_pr_opened("t-pr")  # best-effort: no exception
+diff --git a/cdk/src/handlers/shared/pr-outcome.ts b/cdk/src/handlers/shared/pr-outcome.ts
+index 8590d477..35ba1f84 100644
+--- a/cdk/src/handlers/shared/pr-outcome.ts
++++ b/cdk/src/handlers/shared/pr-outcome.ts
+@@ -55,6 +55,7 @@ const PULL_REQUEST_QUERY = `query($owner: String!, $name: String!, $number: Int!
+       state mergedAt closedAt headRefName isCrossRepository
+       author { login }
+       reviews(first: 100) { nodes { state submittedAt authorCanPushToRepository author { login __typename } } }
++      commits(last: 100) { totalCount nodes { commit { parents { totalCount } authors(first: 10) { nodes { email } } } } }
+     }
+   }
+ }`;
+@@ -104,8 +105,21 @@ export interface PullRequestSnapshot {
+   readonly firstReviewAt: string | null;
+   /** How many of the reviews that count requested changes. */
+   readonly changesRequested: number;
++  /**
++   * E4: commits on the pull request with an author other than the agent's git identity
++   * ({@link AGENT_COMMIT_EMAIL}), merge commits left out. 0 = "merged with no human edits".
++   * null when GitHub returned no commit list, or more than the 100 the query reads: then
++   * the PR is not counted either way.
++   */
++  readonly humanCommits: number | null;
+ }
+ 
++/**
++ * The agent commits as `bgagent <bgagent@noreply.github.com>`: agent/src/repo.py (git config)
++ * and agent/src/pipeline.py (GIT_AUTHOR_EMAIL). Keep in step with both.
++ */
++export const AGENT_COMMIT_EMAIL = 'bgagent@noreply.github.com';
++
+ /** What one read says. A read that fails throws. */
+ export type PullRequestRead =
+   | { readonly kind: 'snapshot'; readonly snapshot: PullRequestSnapshot }
+@@ -164,6 +178,14 @@ interface PullRequestNode {
+   readonly isCrossRepository?: unknown;
+   readonly author?: { readonly login?: unknown } | null;
+   readonly reviews?: { readonly nodes?: unknown } | null;
++  readonly commits?: { readonly totalCount?: unknown; readonly nodes?: unknown } | null;
++}
++
++interface CommitNode {
++  readonly commit?: {
++    readonly parents?: { readonly totalCount?: unknown } | null;
++    readonly authors?: { readonly nodes?: unknown } | null;
++  } | null;
+ }
+ 
+ interface ReviewNode {
+@@ -215,14 +237,39 @@ function reviewsOf(pullRequest: PullRequestNode): Pick<PullRequestSnapshot, 'fir
+   return { firstReviewAt, changesRequested };
+ }
+ 
++/**
++ * E4: how many commits on the pull request a person wrote. A commit counts when any of its
++ * authors (co-authors included) is not the agent's git identity. A merge commit (two parents,
++ * e.g. GitHub's "Update branch" button) brings in other work, not an edit to this change, so it
++ * is left out. Returns null when the list is missing or longer than what the query reads.
++ */
++export function humanCommitsOf(pullRequest: { readonly commits?: PullRequestNode['commits'] }): number | null {
++  const total = pullRequest.commits?.totalCount;
++  const nodes = pullRequest.commits?.nodes;
++  if (typeof total !== 'number' || !Array.isArray(nodes) || nodes.length < total) return null;
++  let human = 0;
++  for (const node of nodes as readonly (CommitNode | null)[]) {
++    const commit = node?.commit;
++    if (!commit) return null;
++    if (typeof commit.parents?.totalCount === 'number' && commit.parents.totalCount > 1) continue;
++    const authors = commit.authors?.nodes;
++    if (!Array.isArray(authors) || authors.length === 0) return null;
++    const byPerson = (authors as readonly ({ email?: unknown } | null)[])
++      .some((a) => typeof a?.email !== 'string' || a.email.toLowerCase() !== AGENT_COMMIT_EMAIL);
++    if (byPerson) human += 1;
++  }
++  return human;
++}
++
+ function snapshotOf(pullRequest: PullRequestNode): PullRequestSnapshot {
+   const state = stateOf(pullRequest.state);
+   const { headRefName: headRef, isCrossRepository: crossRepository } = pullRequest;
+   // A merged pull request ended at its merge, not at the `closedAt` GitHub gives beside it.
+   const closedAt = state === 'merged' ? pullRequest.mergedAt : pullRequest.closedAt;
+   if (state !== null && typeof headRef === 'string' && typeof crossRepository === 'boolean') {
+-    if (state === 'open') return { state, headRef, crossRepository, closedAt: null, ...reviewsOf(pullRequest) };
+-    if (isTime(closedAt)) return { state, headRef, crossRepository, closedAt, ...reviewsOf(pullRequest) };
++    const humanCommits = humanCommitsOf(pullRequest);
++    if (state === 'open') return { state, headRef, crossRepository, closedAt: null, ...reviewsOf(pullRequest), humanCommits };
++    if (isTime(closedAt)) return { state, headRef, crossRepository, closedAt, ...reviewsOf(pullRequest), humanCommits };
+   }
+   throw new Error('GitHub answered with a pull request that is missing its state, head branch, fork flag or close time');
+ }
+@@ -446,11 +493,13 @@ export function firstStateUpdate(tableName: string, taskId: string, state: 'open
+ export function finalStateUpdate(tableName: string, taskId: string, snapshot: PullRequestSnapshot): UpdateCommandInput {
+   // The document client rejects `undefined`: a pull request nobody reviewed gets no `pr_first_review_at`.
+   const reviewed = snapshot.firstReviewAt !== null;
++  const commitsKnown = snapshot.humanCommits !== null;
+   return {
+     TableName: tableName,
+     Key: { task_id: taskId },
+     UpdateExpression: 'SET pr_state = :state, pr_closed_at = :closed_at, pr_changes_requested = :changes_requested'
+-      + (reviewed ? ', pr_first_review_at = :first_review_at' : ''),
++      + (reviewed ? ', pr_first_review_at = :first_review_at' : '')
++      + (commitsKnown ? ', pr_human_commits = :human_commits' : ''),
+     ConditionExpression: 'attribute_exists(task_id) AND (attribute_not_exists(pr_state) OR pr_state = :open)',
+     ExpressionAttributeValues: {
+       ':state': snapshot.state,
+@@ -458,6 +507,7 @@ export function finalStateUpdate(tableName: string, taskId: string, snapshot: Pu
+       ':changes_requested': snapshot.changesRequested,
+       ':open': 'open',
+       ...(reviewed && { ':first_review_at': snapshot.firstReviewAt }),
++      ...(commitsKnown && { ':human_commits': snapshot.humanCommits }),
+     },
+     ReturnValues: 'ALL_NEW',
+   };
+diff --git a/cdk/src/handlers/shared/types.ts b/cdk/src/handlers/shared/types.ts
+index b0d810d3..006d3274 100644
+--- a/cdk/src/handlers/shared/types.ts
++++ b/cdk/src/handlers/shared/types.ts
+@@ -461,6 +461,19 @@ export interface TaskRecord {
+   readonly pr_first_review_at?: string;
+   /** Reviews by such people that requested changes, counted when the final state was recorded. */
+   readonly pr_changes_requested?: number;
++  /**
++   * E4: commits on the pull request by someone other than the agent, merge commits left out,
++   * counted when the final state was recorded. Absent when GitHub's list could not be read in
++   * full, and on records written before this field existed.
++   */
++  readonly pr_human_commits?: number;
++  /** E4: when the agent first opened a pull request for this task (ISO). Set once (if_not_exists). */
++  readonly pr_opened_at?: string;
++  /** E4: token totals of the agent's run, written with the terminal status. */
++  readonly input_tokens?: number;
++  readonly output_tokens?: number;
++  readonly cache_read_input_tokens?: number;
++  readonly cache_creation_input_tokens?: number;
+ }
+ 
+ /** Per-channel override for one notification channel. See
+diff --git a/cdk/src/handlers/shared/value-metrics.ts b/cdk/src/handlers/shared/value-metrics.ts
+new file mode 100644
+index 00000000..8299f9e1
+--- /dev/null
++++ b/cdk/src/handlers/shared/value-metrics.ts
+@@ -0,0 +1,252 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++/**
++ * E4 (take-home): the four value metrics, computed from TaskRecords.
++ *
++ *  1. Share of agent PRs merged with no human edits.
++ *  2. Cost per merged PR (two numbers: per PR, and for the whole fleet).
++ *  3. Tokens per user and per agent, per ISO week.
++ *  4. Time from submit to first PR.
++ *
++ * Where the facts come from (each written once, at the step that knows it):
++ *  - pr_human_commits: the hourly PR sweep's final-state write (pr-outcome.ts
++ *    finalStateUpdate), from the commit authors on the PR.
++ *  - pr_opened_at: the agent, at the pr_created milestone (agent/src/task_state.py
++ *    write_pr_opened, if_not_exists).
++ *  - input/output/cache tokens: the agent's terminal write (task_state.write_terminal).
++ *  - cost_usd, created_at, completed_at, pr_state, pr_closed_at: already on the record.
++ *
++ * Pure: no AWS client, no clock (``now`` is an argument), so the same records
++ * always give the same numbers. Counting rules that keep the numbers honest:
++ *  - A PR is counted once, by its key ``owner/repo#number`` (the scoreboard's
++ *    pullRequestKey), however many tasks (retries, follow-ups) touched it.
++ *  - Cost of a PR = every task that touched it, failed attempts included.
++ *  - A task is counted once by task_id (a list with duplicates, e.g. two pages of
++ *    a scan that overlap, does not double tokens or cost).
++ *  - Merge share is reported per SUBMIT-week cohort, and only once the cohort is
++ *    mature (``maturityDays`` after the week ends). A PR merged on day 10 then
++ *    lands in its own cohort instead of being missed by an earlier count.
++ *  - "Unknown" is kept apart from "no": a merged PR whose commit list could not
++ *    be read is neither touched nor untouched.
++ */
++
++import { prNumberFromTask } from './task-pr-number';
++import type { TaskRecord } from './types';
++
++export type ValueTask = Pick<TaskRecord,
++'task_id' | 'user_id' | 'status' | 'repo' | 'created_at' | 'completed_at' | 'cost_usd'
++| 'pr_url' | 'pr_number' | 'pr_state' | 'pr_closed_at' | 'pr_human_commits' | 'pr_opened_at'
++| 'input_tokens' | 'output_tokens' | 'cache_read_input_tokens' | 'cache_creation_input_tokens'
++| 'resolved_workflow'>;
++
++export interface TokenTotals {
++  input: number;
++  output: number;
++  cacheRead: number;
++  cacheWrite: number;
++}
++
++export interface CohortValue {
++  /** ISO week of submission, e.g. ``2026-W49``. */
++  readonly week: string;
++  /** False until ``maturityDays`` after the week ends: its merge numbers can still move. */
++  readonly mature: boolean;
++  readonly prsOpened: number;
++  readonly prsMerged: number;
++  readonly prsStillOpen: number;
++  /** Merged, and every commit on the PR is the agent's (merge commits aside). */
++  readonly mergedUntouched: number;
++  /** Merged, commit list not known (too long, or recorded before the field existed). */
++  readonly mergedUnknownEdits: number;
++  /** mergedUntouched / (prsMerged - mergedUnknownEdits); null when nothing to divide. */
++  readonly untouchedShare: number | null;
++  /** All spend of tasks submitted this week / PRs of this cohort merged. Failed work included. */
++  readonly fleetCostPerMergedPrUsd: number | null;
++  /** Median of (sum of cost of every task on the PR) over merged PRs. */
++  readonly medianCostOfMergedPrUsd: number | null;
++  /** Median seconds from a task's submit to its first PR, over tasks that opened one. */
++  readonly medianSubmitToFirstPrS: number | null;
++}
++
++export interface ValueReport {
++  readonly cohorts: readonly CohortValue[];
++  /** ``user_id -> week -> totals``, by the week the task finished. */
++  readonly tokensPerUserWeek: Readonly<Record<string, Readonly<Record<string, TokenTotals>>>>;
++  /** ``workflow id -> week -> totals``. "Agent" = the workflow the task ran. */
++  readonly tokensPerAgentWeek: Readonly<Record<string, Readonly<Record<string, TokenTotals>>>>;
++}
++
++const MS_PER_DAY = 86_400_000;
++const DAYS_PER_WEEK = 7;
++/** getUTCDay() is 0 for Sunday; ISO weeks start on Monday. Shift so Monday = 0. */
++const SUNDAY_TO_MONDAY_SHIFT = 6;
++/** Thursday is Monday + 3: the ISO week belongs to the year its Thursday is in. */
++const MONDAY_TO_THURSDAY = 3;
++/** Decimal places kept for shares and dollar amounts. */
++const PLACES = 4;
++
++/** ISO-8601 week (``YYYY-Www``) of an instant, in UTC. Week 1 holds the year's first Thursday. */
++export function isoWeek(ms: number): string {
++  const d = new Date(ms);
++  const day = (d.getUTCDay() + SUNDAY_TO_MONDAY_SHIFT) % DAYS_PER_WEEK; // Monday = 0
++  const thursday = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day + MONDAY_TO_THURSDAY);
++  const year = new Date(thursday).getUTCFullYear();
++  const week = Math.ceil(((thursday - Date.UTC(year, 0, 1)) / MS_PER_DAY + 1) / DAYS_PER_WEEK);
++  return `${year}-W${String(week).padStart(2, '0')}`;
++}
++
++/** Monday 00:00 UTC that starts the ISO week of ``ms``. */
++function weekStartMs(ms: number): number {
++  const d = new Date(ms);
++  const day = (d.getUTCDay() + SUNDAY_TO_MONDAY_SHIFT) % DAYS_PER_WEEK;
++  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - day);
++}
++
++function epoch(value: unknown): number | null {
++  if (typeof value !== 'string' || value === '') return null;
++  const ms = Date.parse(value);
++  return Number.isFinite(ms) ? ms : null;
++}
++
++/** cost_usd is stored as a STRING by the agent (task_state.write_terminal) and as a number elsewhere. */
++function cost(task: ValueTask): number {
++  const n = typeof task.cost_usd === 'number' ? task.cost_usd : Number(task.cost_usd);
++  return Number.isFinite(n) && n > 0 ? n : 0;
++}
++
++function prKey(task: ValueTask): string | null {
++  const n = prNumberFromTask(task);
++  return typeof task.repo === 'string' && task.repo !== '' && n !== null ? `${task.repo.toLowerCase()}#${n}` : null;
++}
++
++function median(values: readonly number[]): number | null {
++  if (values.length === 0) return null;
++  const s = [...values].sort((a, b) => a - b);
++  const mid = Math.floor(s.length / 2);
++  return s.length % 2 === 1 ? s[mid] : (s[mid - 1] + s[mid]) / 2;
++}
++
++const round = (n: number, places: number): number => Math.round(n * 10 ** places) / 10 ** places;
++
++function tokensOf(task: ValueTask): TokenTotals | null {
++  const t = {
++    input: task.input_tokens,
++    output: task.output_tokens,
++    cacheRead: task.cache_read_input_tokens,
++    cacheWrite: task.cache_creation_input_tokens,
++  };
++  if (Object.values(t).every((v) => v === undefined)) return null;
++  return { input: t.input ?? 0, output: t.output ?? 0, cacheRead: t.cacheRead ?? 0, cacheWrite: t.cacheWrite ?? 0 };
++}
++
++function addTokens(into: Record<string, Record<string, TokenTotals>>, key: string, week: string, t: TokenTotals): void {
++  const byWeek = (into[key] ??= {});
++  const cur = (byWeek[week] ??= { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 });
++  cur.input += t.input;
++  cur.output += t.output;
++  cur.cacheRead += t.cacheRead;
++  cur.cacheWrite += t.cacheWrite;
++}
++
++interface PrAgg {
++  firstSubmitMs: number;
++  cost: number;
++  state: string | undefined;
++  humanCommits: number | undefined;
++}
++
++/** Build the E4 report. ``maturityDays``: how long after a cohort's week ends its merge numbers are final. */
++export function buildValueReport(tasks: readonly ValueTask[], now: Date, maturityDays = 14): ValueReport {
++  // 1. One record per task_id: the last one wins (a later read is a later state).
++  const byId = new Map<string, ValueTask>();
++  for (const t of tasks) byId.set(t.task_id, t);
++  const unique = [...byId.values()];
++
++  // 2. One aggregate per PR, over every task that touched it.
++  const prs = new Map<string, PrAgg>();
++  for (const t of unique) {
++    const key = prKey(t);
++    const submitted = epoch(t.created_at);
++    if (key === null || submitted === null) continue;
++    const agg = prs.get(key) ?? { firstSubmitMs: submitted, cost: 0, state: undefined, humanCommits: undefined };
++    agg.firstSubmitMs = Math.min(agg.firstSubmitMs, submitted);
++    agg.cost += cost(t);
++    // The PR's final state is written on the task that opened it; any task carrying one tells it.
++    if (t.pr_state !== undefined) agg.state = t.pr_state;
++    if (t.pr_human_commits !== undefined) agg.humanCommits = t.pr_human_commits;
++    prs.set(key, agg);
++  }
++
++  // 3. Cohorts by submit week.
++  interface Cohort { spend: number; prs: PrAgg[]; firstPrS: number[] }
++  const cohorts = new Map<string, Cohort & { startMs: number }>();
++  const cohortOf = (ms: number) => {
++    const week = isoWeek(ms);
++    let c = cohorts.get(week);
++    if (!c) { c = { spend: 0, prs: [], firstPrS: [], startMs: weekStartMs(ms) }; cohorts.set(week, c); }
++    return c;
++  };
++  for (const t of unique) {
++    const submitted = epoch(t.created_at);
++    if (submitted === null) continue;
++    const c = cohortOf(submitted);
++    c.spend += cost(t);
++    const opened = epoch(t.pr_opened_at);
++    if (opened !== null && opened >= submitted) c.firstPrS.push((opened - submitted) / 1000);
++  }
++  for (const agg of prs.values()) cohortOf(agg.firstSubmitMs).prs.push(agg);
++
++  const nowMs = now.getTime();
++  const cohortValues: CohortValue[] = [...cohorts.entries()]
++    .sort(([a], [b]) => a.localeCompare(b))
++    .map(([week, c]) => {
++      const merged = c.prs.filter((p) => p.state === 'merged');
++      const unknown = merged.filter((p) => p.humanCommits === undefined).length;
++      const untouched = merged.filter((p) => p.humanCommits === 0).length;
++      const known = merged.length - unknown;
++      return {
++        week,
++        mature: nowMs >= c.startMs + (DAYS_PER_WEEK + maturityDays) * MS_PER_DAY,
++        prsOpened: c.prs.length,
++        prsMerged: merged.length,
++        prsStillOpen: c.prs.filter((p) => p.state === undefined || p.state === 'open').length,
++        mergedUntouched: untouched,
++        mergedUnknownEdits: unknown,
++        untouchedShare: known > 0 ? round(untouched / known, PLACES) : null,
++        fleetCostPerMergedPrUsd: merged.length > 0 ? round(c.spend / merged.length, PLACES) : null,
++        medianCostOfMergedPrUsd: median(merged.map((p) => round(p.cost, PLACES))),
++        medianSubmitToFirstPrS: median(c.firstPrS),
++      };
++    });
++
++  // 4. Tokens per user and per agent, by the week the task finished.
++  const perUser: Record<string, Record<string, TokenTotals>> = {};
++  const perAgent: Record<string, Record<string, TokenTotals>> = {};
++  for (const t of unique) {
++    const tokens = tokensOf(t);
++    const finished = epoch(t.completed_at);
++    if (!tokens || finished === null) continue;
++    const week = isoWeek(finished);
++    addTokens(perUser, t.user_id, week, tokens);
++    addTokens(perAgent, t.resolved_workflow?.id ?? 'unknown', week, tokens);
++  }
++
++  return { cohorts: cohortValues, tokensPerUserWeek: perUser, tokensPerAgentWeek: perAgent };
++}
+diff --git a/cdk/test/emulator/pr-outcome-sweep.emulator.ts b/cdk/test/emulator/pr-outcome-sweep.emulator.ts
+index 55f49e0d..74b15577 100644
+--- a/cdk/test/emulator/pr-outcome-sweep.emulator.ts
++++ b/cdk/test/emulator/pr-outcome-sweep.emulator.ts
+@@ -378,6 +378,7 @@ describe('pull-request outcome sweep against the AWS Emulator', () => {
+       closedAt: wholeSecondStamp(mergedAtMs + HOUR_MS),
+       firstReviewAt: null,
+       changesRequested: 0,
++      humanCommits: null,
+     };
+     await expect(ddb.send(new UpdateCommand(finalStateUpdate(process.env.TASK_TABLE_NAME!, task.task_id, closedLater))))
+       .rejects.toMatchObject({ name: 'ConditionalCheckFailedException' });
+@@ -466,6 +467,7 @@ describe('pull-request outcome sweep against the AWS Emulator', () => {
+       closedAt: wholeSecondStamp(Date.now() - HOUR_MS),
+       firstReviewAt: null,
+       changesRequested: 0,
++      humanCommits: null,
+     };
+ 
+     // An update without the condition on the key creates the item.
+diff --git a/cdk/test/handlers/shared/pr-human-commits.test.ts b/cdk/test/handlers/shared/pr-human-commits.test.ts
+new file mode 100644
+index 00000000..2aafb819
+--- /dev/null
++++ b/cdk/test/handlers/shared/pr-human-commits.test.ts
+@@ -0,0 +1,92 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++import { AGENT_COMMIT_EMAIL, finalStateUpdate, humanCommitsOf, type PullRequestSnapshot } from '../../../src/handlers/shared/pr-outcome';
++
++/** E4 "merged with no human edits": which commits on an agent PR a person wrote. */
++
++const agent = { email: AGENT_COMMIT_EMAIL };
++const person = { email: 'dev@acme.example' };
++const commit = (authors: Array<{ email?: unknown } | null>, parents = 1) =>
++  ({ commit: { parents: { totalCount: parents }, authors: { nodes: authors } } });
++const list = (...nodes: unknown[]) => ({ commits: { totalCount: nodes.length, nodes } });
++
++describe('humanCommitsOf', () => {
++  test('only agent commits -> 0 (untouched)', () => {
++    expect(humanCommitsOf(list(commit([agent]), commit([agent])))).toBe(0);
++  });
++
++  test('agent email is matched case-insensitively', () => {
++    expect(humanCommitsOf(list(commit([{ email: 'BGAgent@NoReply.GitHub.com' }])))).toBe(0);
++  });
++
++  test('a commit by a person counts', () => {
++    expect(humanCommitsOf(list(commit([agent]), commit([person])))).toBe(1);
++  });
++
++  test('a person as CO-author of an agent commit counts', () => {
++    expect(humanCommitsOf(list(commit([agent, person])))).toBe(1);
++  });
++
++  test('an author with no email is treated as a person, not as the agent', () => {
++    expect(humanCommitsOf(list(commit([{}])))).toBe(1);
++    expect(humanCommitsOf(list(commit([null])))).toBe(1);
++  });
++
++  test('a merge commit (two parents, e.g. "Update branch") is not an edit', () => {
++    expect(humanCommitsOf(list(commit([agent]), commit([person], 2)))).toBe(0);
++  });
++
++  test('more commits than the query read -> unknown, not 0', () => {
++    expect(humanCommitsOf({ commits: { totalCount: 150, nodes: [commit([agent])] } })).toBeNull();
++  });
++
++  test('no commit list at all -> unknown', () => {
++    expect(humanCommitsOf({})).toBeNull();
++    expect(humanCommitsOf({ commits: null })).toBeNull();
++    expect(humanCommitsOf({ commits: { totalCount: 1, nodes: [{ commit: null }] } })).toBeNull();
++    expect(humanCommitsOf({ commits: { totalCount: 1, nodes: [{ commit: { authors: { nodes: [] } } }] } })).toBeNull();
++  });
++});
++
++describe('finalStateUpdate writes pr_human_commits', () => {
++  const base: PullRequestSnapshot = {
++    state: 'merged',
++    headRef: 'bgagent/t/x',
++    crossRepository: false,
++    closedAt: '2026-12-01T10:00:00Z',
++    firstReviewAt: null,
++    changesRequested: 0,
++    humanCommits: 0,
++  };
++
++  test('known count -> written in the same once-only update as the final state', () => {
++    const u = finalStateUpdate('Tasks', 't1', base);
++    expect(u.UpdateExpression).toContain('pr_human_commits = :human_commits');
++    expect(u.ExpressionAttributeValues![':human_commits']).toBe(0);
++    // Same condition as before: lands once, on a record with no state or `open`.
++    expect(u.ConditionExpression).toBe('attribute_exists(task_id) AND (attribute_not_exists(pr_state) OR pr_state = :open)');
++  });
++
++  test('unknown count -> the field is left out (absent means unknown, never 0)', () => {
++    const u = finalStateUpdate('Tasks', 't1', { ...base, humanCommits: null });
++    expect(u.UpdateExpression).not.toContain('pr_human_commits');
++    expect(u.ExpressionAttributeValues).not.toHaveProperty(':human_commits');
++  });
++});
+diff --git a/cdk/test/handlers/shared/pr-outcome.test.ts b/cdk/test/handlers/shared/pr-outcome.test.ts
+index 17fcdb8f..1d86ff75 100644
+--- a/cdk/test/handlers/shared/pr-outcome.test.ts
++++ b/cdk/test/handlers/shared/pr-outcome.test.ts
+@@ -136,6 +136,7 @@ describe('fetchPullRequest', () => {
+         + ' state mergedAt closedAt headRefName isCrossRepository'
+         + ' author { login }'
+         + ' reviews(first: 100) { nodes { state submittedAt authorCanPushToRepository author { login __typename } } }'
++        + ' commits(last: 100) { totalCount nodes { commit { parents { totalCount } authors(first: 10) { nodes { email } } } } }'
+         + ' } } }',
+       );
+     });
+@@ -483,6 +484,8 @@ describe('fetchPullRequest', () => {
+         closedAt: null,
+         firstReviewAt: null,
+         changesRequested: 0,
++        // The stub answer selects no commits: unknown, not zero.
++        humanCommits: null,
+       });
+     });
+ 
+@@ -799,6 +802,7 @@ const snapshot = (overrides: Partial<PullRequestSnapshot> = {}): PullRequestSnap
+   closedAt: null,
+   firstReviewAt: null,
+   changesRequested: 0,
++  humanCommits: null,
+   ...overrides,
+ });
+ 
+diff --git a/cdk/test/handlers/shared/value-metrics.test.ts b/cdk/test/handlers/shared/value-metrics.test.ts
+new file mode 100644
+index 00000000..f204eb26
+--- /dev/null
++++ b/cdk/test/handlers/shared/value-metrics.test.ts
+@@ -0,0 +1,137 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++import { buildValueReport, isoWeek, type ValueTask } from '../../../src/handlers/shared/value-metrics';
++
++/** E4: share merged untouched, cost per merged PR, tokens per user/agent/week, submit to first PR. */
++
++const NOW = new Date('2026-12-31T00:00:00Z'); // every cohort below is mature (14 days) unless said
++const task = (over: Partial<ValueTask> & { task_id: string }): ValueTask => ({
++  user_id: 'u1',
++  status: 'COMPLETED',
++  repo: 'acme/orders',
++  created_at: '2026-11-02T10:00:00Z',
++  completed_at: '2026-11-02T11:00:00Z',
++  resolved_workflow: { id: 'coding/new-task-v1', version: '1' },
++  ...over,
++} as ValueTask);
++
++describe('isoWeek (UTC)', () => {
++  test.each([
++    ['2026-01-01T00:00:00Z', '2026-W01'], // Thursday: week 1
++    ['2027-01-01T12:00:00Z', '2026-W53'], // Friday: still the last week of 2026
++    ['2024-12-30T00:00:00Z', '2025-W01'], // Monday that starts 2025's week 1
++    ['2026-11-08T23:59:59Z', '2026-W45'], // Sunday night stays in its week
++    ['2026-11-09T00:00:00Z', '2026-W46'], // Monday 00:00 UTC starts the next
++  ])('%s -> %s', (iso, week) => expect(isoWeek(Date.parse(iso))).toBe(week));
++});
++
++describe('merged with no human edits', () => {
++  test('counts PRs, not tasks; unknown is kept apart from "no"', () => {
++    const r = buildValueReport([
++      task({ task_id: 'a', pr_url: 'https://github.com/acme/orders/pull/1', pr_state: 'merged', pr_human_commits: 0 }),
++      task({ task_id: 'b', pr_url: 'https://github.com/acme/orders/pull/2', pr_state: 'merged', pr_human_commits: 3 }),
++      task({ task_id: 'c', pr_url: 'https://github.com/acme/orders/pull/3', pr_state: 'merged' }), // commit list unknown
++      task({ task_id: 'd', pr_url: 'https://github.com/acme/orders/pull/4', pr_state: 'closed', pr_human_commits: 0 }),
++      task({ task_id: 'e', pr_url: 'https://github.com/acme/orders/pull/5' }), // still open
++    ], NOW);
++    const [c] = r.cohorts;
++    expect(c).toMatchObject({ prsOpened: 5, prsMerged: 3, prsStillOpen: 1, mergedUntouched: 1, mergedUnknownEdits: 1 });
++    expect(c.untouchedShare).toBe(0.5); // 1 of the 2 merged PRs whose commits are known
++  });
++
++  test('a follow-up task on the same PR does not make it a second PR', () => {
++    const r = buildValueReport([
++      task({ task_id: 'open', pr_url: 'https://github.com/acme/orders/pull/7', pr_state: 'merged', pr_human_commits: 0 }),
++      task({ task_id: 'iter', pr_number: 7, created_at: '2026-11-03T10:00:00Z' }),
++    ], NOW);
++    expect(r.cohorts).toHaveLength(1);
++    expect(r.cohorts[0].prsOpened).toBe(1);
++  });
++});
++
++describe('cost per merged PR', () => {
++  test('per PR: every task on it, failed attempts included; cost_usd stored as a string is read', () => {
++    const r = buildValueReport([
++      task({ task_id: 'try1', status: 'FAILED', cost_usd: '2.50', pr_url: 'https://github.com/acme/orders/pull/9' }),
++      task({ task_id: 'try2', cost_usd: '1.50', pr_url: 'https://github.com/acme/orders/pull/9', pr_state: 'merged', pr_human_commits: 0 }),
++    ], NOW);
++    expect(r.cohorts[0].medianCostOfMergedPrUsd).toBe(4);
++  });
++
++  test('fleet: all spend of the cohort, including tasks that never opened a PR, over merged PRs', () => {
++    const r = buildValueReport([
++      task({ task_id: 'ok', cost_usd: 3, pr_url: 'https://github.com/acme/orders/pull/1', pr_state: 'merged', pr_human_commits: 0 }),
++      task({ task_id: 'nopr', status: 'FAILED', cost_usd: '5' }),
++    ], NOW);
++    expect(r.cohorts[0].fleetCostPerMergedPrUsd).toBe(8);
++  });
++
++  test('the same record read twice (overlapping pages) is counted once', () => {
++    const t = task({ task_id: 'dup', cost_usd: '2', pr_url: 'https://github.com/acme/orders/pull/1', pr_state: 'merged', pr_human_commits: 0 });
++    const r = buildValueReport([t, t], NOW);
++    expect(r.cohorts[0].fleetCostPerMergedPrUsd).toBe(2);
++  });
++});
++
++describe('cohort maturity: a PR merged after an early count is not lost', () => {
++  const merged = task({ task_id: 'late', created_at: '2026-12-14T09:00:00Z', pr_url: 'https://github.com/acme/orders/pull/1', pr_state: 'merged', pr_human_commits: 0 });
++  test('the PR counts in its SUBMIT week, whenever it merged', () => {
++    const r = buildValueReport([merged], NOW);
++    expect(r.cohorts[0].week).toBe('2026-W51');
++  });
++  test('immature until 14 days after the week ends', () => {
++    expect(buildValueReport([merged], new Date('2026-12-30T00:00:00Z')).cohorts[0].mature).toBe(false);
++    expect(buildValueReport([merged], new Date('2027-01-04T00:00:00Z')).cohorts[0].mature).toBe(true);
++  });
++});
++
++describe('time from submit to first PR', () => {
++  test('pr_opened_at - created_at, median over tasks that opened one', () => {
++    const r = buildValueReport([
++      task({ task_id: 'a', created_at: '2026-11-02T10:00:00Z', pr_opened_at: '2026-11-02T10:10:00Z' }),
++      task({ task_id: 'b', created_at: '2026-11-02T10:00:00Z', pr_opened_at: '2026-11-02T10:30:00Z' }),
++      task({ task_id: 'c', created_at: '2026-11-02T10:00:00Z' }), // no PR: not in the median
++      task({ task_id: 'd', created_at: '2026-11-02T10:00:00Z', pr_opened_at: '2026-11-02T09:00:00Z' }), // clock skew: ignored
++    ], NOW);
++    expect(r.cohorts[0].medianSubmitToFirstPrS).toBe(1200);
++  });
++});
++
++describe('tokens per user and per agent per week', () => {
++  test('summed by finish week; tasks without token fields are not counted as zero-token tasks', () => {
++    const r = buildValueReport([
++      task({ task_id: 'a', user_id: 'u1', completed_at: '2026-11-02T11:00:00Z', input_tokens: 100, output_tokens: 10 }),
++      task({ task_id: 'b', user_id: 'u1', completed_at: '2026-11-03T11:00:00Z', input_tokens: 50, cache_read_input_tokens: 500 }),
++      task({
++        task_id: 'c',
++        user_id: 'u2',
++        completed_at: '2026-11-10T11:00:00Z',
++        output_tokens: 7,
++        resolved_workflow: { id: 'coding/pr-review-v1', version: '1' },
++      }),
++      task({ task_id: 'old', user_id: 'u3' }), // recorded before token fields existed
++    ], NOW);
++    expect(r.tokensPerUserWeek).toEqual({
++      u1: { '2026-W45': { input: 150, output: 10, cacheRead: 500, cacheWrite: 0 } },
++      u2: { '2026-W46': { input: 0, output: 7, cacheRead: 0, cacheWrite: 0 } },
++    });
++    expect(Object.keys(r.tokensPerAgentWeek).sort()).toEqual(['coding/new-task-v1', 'coding/pr-review-v1']);
++  });
++});
+-- 
+2.43.0
+

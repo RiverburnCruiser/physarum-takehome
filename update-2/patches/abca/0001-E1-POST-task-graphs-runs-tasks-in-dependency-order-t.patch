@@ -1,0 +1,1151 @@
+From 6e26af7e95c9add32aaee8c1f5e6a083db23e0ee Mon Sep 17 00:00:00 2001
+From: Avish Santhosh <127723689+RiverburnCruiser@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 06:46:40 +0000
+Subject: [PATCH 1/3] E1: POST /task-graphs runs tasks in dependency order
+ through the existing orchestration executor
+
+Wires the unused declarativeGraphSource seam (orchestration-graph-source.ts)
+to an API route. Nodes are stored in OrchestrationTable, roots released at
+submit, dependents released by the existing TaskTable-stream reconciler,
+stacked on the predecessor's branch by selectBaseBranch.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Mm3XtHkQ2uDFvbZta3vwEC
+---
+ cdk/src/constructs/task-api.ts                |  55 +++
+ cdk/src/handlers/create-task-graph.ts         |  72 ++++
+ .../handlers/shared/create-task-graph-core.ts | 298 ++++++++++++++++
+ cdk/src/stacks/agent.ts                       |   2 +
+ .../constructs/task-api-task-graphs.test.ts   |  68 ++++
+ cdk/test/handlers/create-task-graph.test.ts   | 321 ++++++++++++++++++
+ cdk/test/handlers/support/in-memory-ddb.ts    | 231 +++++++++++++
+ 7 files changed, 1047 insertions(+)
+ create mode 100644 cdk/src/handlers/create-task-graph.ts
+ create mode 100644 cdk/src/handlers/shared/create-task-graph-core.ts
+ create mode 100644 cdk/test/constructs/task-api-task-graphs.test.ts
+ create mode 100644 cdk/test/handlers/create-task-graph.test.ts
+ create mode 100644 cdk/test/handlers/support/in-memory-ddb.ts
+
+diff --git a/cdk/src/constructs/task-api.ts b/cdk/src/constructs/task-api.ts
+index 06d401b8..eeaaaf24 100644
+--- a/cdk/src/constructs/task-api.ts
++++ b/cdk/src/constructs/task-api.ts
+@@ -263,6 +263,14 @@ export interface TaskApiProps {
+    */
+   readonly userConcurrencyTable?: dynamodb.ITable;
+ 
++  /**
++   * The orchestration table (one row per node of a task graph). When provided,
++   * ``POST /task-graphs`` is created: the caller submits tasks with
++   * ``depends_on`` edges and the existing orchestration executor runs them in
++   * order (take-home E1).
++   */
++  readonly orchestrationTable?: dynamodb.ITable;
++
+   /**
+    * Monthly user/team budget configuration and spend table. When provided,
+    * task creation resolves Cognito groups and enforces hard-stop budgets.
+@@ -862,6 +870,47 @@ export class TaskApi extends Construct {
+       props.attachmentsBucket.grantDelete(createTaskFn);
+     }
+ 
++    // --- Task graphs (E1): tasks that run one after another, with dependencies ---
++    // Same checks as POST /tasks (each node goes through createTaskCore), so the
++    // same grants, plus the orchestration table and the concurrency counter it
++    // reads to throttle the first release. No attachments on this route.
++    let createTaskGraphFn: lambda.NodejsFunction | undefined;
++    if (props.orchestrationTable) {
++      const graphEnv: Record<string, string> = {
++        ...createTaskEnv,
++        ORCHESTRATION_TABLE_NAME: props.orchestrationTable.tableName,
++        MAX_CONCURRENT_TASKS_PER_USER: maxConcurrentTasksPerUser,
++      };
++      if (props.userConcurrencyTable) graphEnv.USER_CONCURRENCY_TABLE_NAME = props.userConcurrencyTable.tableName;
++      createTaskGraphFn = new lambda.NodejsFunction(this, 'CreateTaskGraphFn', {
++        entry: path.join(handlersDir, 'create-task-graph.ts'),
++        handler: 'handler',
++        runtime: Runtime.NODEJS_24_X,
++        architecture: Architecture.ARM_64,
++        environment: graphEnv,
++        bundling: commonBundling,
++        timeout: Duration.seconds(API_HANDLER_TIMEOUT_SECONDS),
++      });
++      props.orchestrationTable.grantReadWriteData(createTaskGraphFn);
++      props.taskTable.grantReadWriteData(createTaskGraphFn);
++      props.taskEventsTable.grantReadWriteData(createTaskGraphFn);
++      if (props.userConcurrencyTable) props.userConcurrencyTable.grantReadData(createTaskGraphFn);
++      if (props.repoTable) props.repoTable.grantReadData(createTaskGraphFn);
++      if (props.budgetTable) props.budgetTable.grantReadData(createTaskGraphFn);
++      if (props.orchestratorFunctionArn) {
++        createTaskGraphFn.addToRolePolicy(new iam.PolicyStatement({
++          actions: ['lambda:InvokeFunction'],
++          resources: [props.orchestratorFunctionArn],
++        }));
++      }
++      if (props.guardrailId) {
++        createTaskGraphFn.addToRolePolicy(new iam.PolicyStatement({
++          actions: ['bedrock:ApplyGuardrail'],
++          resources: [Stack.of(this).formatArn({ service: 'bedrock', resource: 'guardrail', resourceName: props.guardrailId })],
++        }));
++      }
++    }
++
+     // --- Confirm-uploads Lambda (presigned upload flow) ---
+     let confirmUploadsFn: lambda.NodejsFunction | undefined;
+     if (props.attachmentsBucket && props.userConcurrencyTable) {
+@@ -920,6 +969,7 @@ export class TaskApi extends Construct {
+     // Collect all Lambda functions for cdk-nag suppressions
+     const allFunctions: lambda.NodejsFunction[] = [createTaskFn, getTaskFn, listTasksFn, cancelTaskFn, getTaskEventsFn, getTaskReplayFn];
+     if (confirmUploadsFn) allFunctions.push(confirmUploadsFn);
++    if (createTaskGraphFn) allFunctions.push(createTaskGraphFn);
+ 
+     // Every `LambdaIntegration` below passes `allowTestInvoke: false`, dropping the
+     // second `AWS::Lambda::Permission` per method that CDK emits by default for the
+@@ -934,6 +984,11 @@ export class TaskApi extends Construct {
+     tasks.addMethod('POST', new apigw.LambdaIntegration(createTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+     tasks.addMethod('GET', new apigw.LambdaIntegration(listTasksFn, { allowTestInvoke: false }), cognitoAuthOptions);
+ 
++    if (createTaskGraphFn) {
++      this.api.root.addResource('task-graphs')
++        .addMethod('POST', new apigw.LambdaIntegration(createTaskGraphFn, { allowTestInvoke: false }), cognitoAuthOptions);
++    }
++
+     const taskById = tasks.addResource('{task_id}');
+     taskById.addMethod('GET', new apigw.LambdaIntegration(getTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+     taskById.addMethod('DELETE', new apigw.LambdaIntegration(cancelTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+diff --git a/cdk/src/handlers/create-task-graph.ts b/cdk/src/handlers/create-task-graph.ts
+new file mode 100644
+index 00000000..4fc7e4ac
+--- /dev/null
++++ b/cdk/src/handlers/create-task-graph.ts
+@@ -0,0 +1,72 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
++import { ulid } from 'ulid';
++import { createTaskCore } from './shared/create-task-core';
++import { createTaskGraphCore } from './shared/create-task-graph-core';
++import { extractUserId } from './shared/gateway';
++import { logger } from './shared/logger';
++import { ErrorCode, errorResponse } from './shared/response';
++import { makeDocClient } from './shared/ua';
++import { parseBody } from './shared/validation';
++
++const ddb = makeDocClient();
++const ORCHESTRATION_TABLE = process.env.ORCHESTRATION_TABLE_NAME;
++const USER_CONCURRENCY_TABLE = process.env.USER_CONCURRENCY_TABLE_NAME;
++const MAX_CONCURRENT = Number(process.env.MAX_CONCURRENT_TASKS_PER_USER ?? '10');
++
++/**
++ * POST /v1/task-graphs: create tasks that run one after another, with
++ * dependencies (Cognito-authenticated). Body:
++ *   { "repo": "owner/repo",
++ *     "nodes": [ { "id": "add-column", "task_description": "..." },
++ *                { "id": "add-endpoint", "task_description": "...", "depends_on": ["add-column"] } ] }
++ * Each node becomes an ordinary task through createTaskCore when its turn comes,
++ * so every node still passes onboarding, budget, guardrail and admission checks.
++ */
++export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
++  const requestId = ulid();
++  try {
++    const userId = extractUserId(event);
++    if (!userId) {
++      return errorResponse(401, ErrorCode.UNAUTHORIZED, 'Missing or invalid authentication.', requestId);
++    }
++    if (!ORCHESTRATION_TABLE) {
++      return errorResponse(500, ErrorCode.INTERNAL_ERROR, 'Task graphs are not enabled in this deployment.', requestId);
++    }
++    const body = parseBody<unknown>(event.body);
++    if (body === null) {
++      return errorResponse(400, ErrorCode.VALIDATION_ERROR, 'Request body must be valid JSON.', requestId);
++    }
++    const idempotencyKey = event.headers['Idempotency-Key'] ?? event.headers['idempotency-key'];
++    return await createTaskGraphCore(body, { userId, idempotencyKey: idempotencyKey ?? undefined }, {
++      ddb,
++      orchestrationTable: ORCHESTRATION_TABLE,
++      createTaskCore,
++      now: () => new Date().toISOString(),
++      newKey: () => ulid(),
++      ...(USER_CONCURRENCY_TABLE && { userConcurrencyTable: USER_CONCURRENCY_TABLE }),
++      maxConcurrentPerUser: MAX_CONCURRENT,
++    }, requestId);
++  } catch (err) {
++    logger.error('Failed to create task graph', { error: String(err), request_id: requestId });
++    return errorResponse(500, ErrorCode.INTERNAL_ERROR, 'Internal server error.', requestId);
++  }
++}
+diff --git a/cdk/src/handlers/shared/create-task-graph-core.ts b/cdk/src/handlers/shared/create-task-graph-core.ts
+new file mode 100644
+index 00000000..6ade0bbf
+--- /dev/null
++++ b/cdk/src/handlers/shared/create-task-graph-core.ts
+@@ -0,0 +1,298 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++/**
++ * E1 (take-home): run tasks one after another, with dependencies, for ANY task.
++ *
++ * Today only Linear and Jira sub-issues reach the orchestration executor
++ * (validate -> seed -> reconcile -> release -> stack). The executor already has a
++ * "declarative graph" slot, ``declarativeGraphSource`` in
++ * ``orchestration-graph-source.ts``, which no caller used. This module is that
++ * caller: it takes a task graph from an API request body and hands it to the SAME
++ * pipeline the Jira webhook processor uses (``jira-webhook-processor.ts``, the
++ * ``discoverOrchestration`` -> ``releaseReadyChildren`` ->
++ * ``applyTerminalCreateFailures`` block).
++ *
++ * Nothing downstream changes:
++ *  - Edges live in ``OrchestrationTable`` (one row per node, ``depends_on`` list).
++ *  - Roots are released here; every later node is released by the existing
++ *    TaskTable-stream reconciler (``orchestration-reconciler.ts``) when all its
++ *    predecessors reach ``succeeded`` (COMPLETED and build not failed,
++ *    ``orchestration-reconcile.ts`` ``isSuccess``).
++ *  - B starts from A's branch: ``selectBaseBranch`` (``orchestration-base-branch.ts``)
++ *    stacks a node with one predecessor on that predecessor's ``child_branch_name``.
++ *  - B is never started twice: ``releaseChild`` claims the row
++ *    (blocked|ready -> releasing) before ``createTaskCore``, and the create carries
++ *    a deterministic idempotency key.
++ *  - A fails -> every dependent becomes ``skipped`` (``computeReconcilePlan``).
++ *  - A cycle, a dangling edge or a duplicate id is rejected before anything is
++ *    stored (``validateDag``).
++ *
++ * The graph is owned by the caller: ``platform_user_id`` is the verified user, and
++ * the graph's identity (``parent_issue_ref``) contains that user id, so one user
++ * cannot replay or extend another user's graph.
++ */
++
++import type { DynamoDBDocumentClient } from '@aws-sdk/lib-dynamodb';
++import type { APIGatewayProxyResult } from 'aws-lambda';
++import type { createTaskCore as CreateTaskCoreFn } from './create-task-core';
++import type { SubIssueNode } from './linear-subissue-fetch';
++import { logger } from './logger';
++import { discoverOrchestration } from './orchestration-discovery';
++import { declarativeGraphSource } from './orchestration-graph-source';
++import { applyTerminalCreateFailures, readConcurrencyBudget, releaseReadyChildren } from './orchestration-release';
++import {
++  deriveOrchestrationId,
++  loadOrchestration,
++  type OrchestrationChildRow,
++  type OrchestrationReleaseContext,
++} from './orchestration-store';
++import { ErrorCode, errorResponse, successResponse } from './response';
++import { isValidIdempotencyKey, isValidRepo, isValidTaskDescriptionLength, MAX_TASK_DESCRIPTION_LENGTH } from './validation';
++
++/** Most nodes one request may carry. A graph is a plan, not a backlog. */
++export const MAX_GRAPH_NODES = 20;
++
++/**
++ * Node ids become part of a DynamoDB sort key and of the child's idempotency key
++ * (``orch_<32hex>_<id>[_<26-char ULID>]``), which createTaskCore limits to
++ * ``/^[a-zA-Z0-9_-]{1,128}$/``. 40 characters keeps the longest key at
++ * 5 + 32 + 1 + 40 + 1 + 26 = 105. Underscore is not allowed so that a user id can
++ * never look like the synthetic ``__integration`` node, and ``#`` is not allowed
++ * because ``loadOrchestration`` treats any sort key containing ``#`` as a marker
++ * row, not a node.
++ */
++const NODE_ID_PATTERN = /^[a-zA-Z0-9-]{1,40}$/;
++
++/** One node of the request body. */
++export interface TaskGraphNodeRequest {
++  readonly id: string;
++  readonly task_description: string;
++  readonly title?: string;
++  readonly depends_on?: readonly string[];
++}
++
++/** Request body of ``POST /v1/task-graphs``. */
++export interface CreateTaskGraphRequest {
++  /** One repository for the whole graph: stacking needs the branches in one repo. */
++  readonly repo: string;
++  readonly nodes: readonly TaskGraphNodeRequest[];
++}
++
++export interface CreateTaskGraphContext {
++  /** Verified caller (Cognito ``sub``). */
++  readonly userId: string;
++  /** Idempotency-Key header. Same user + same key = same graph. */
++  readonly idempotencyKey?: string;
++}
++
++/** Everything with a side effect is injected, so the core is testable without AWS. */
++export interface CreateTaskGraphDeps {
++  readonly ddb: DynamoDBDocumentClient;
++  readonly orchestrationTable: string;
++  readonly createTaskCore: typeof CreateTaskCoreFn;
++  readonly now: () => string;
++  /** Fresh graph key when the caller sent no Idempotency-Key. */
++  readonly newKey: () => string;
++  readonly userConcurrencyTable?: string;
++  readonly maxConcurrentPerUser?: number;
++}
++
++/** Node view returned to the caller. */
++export interface TaskGraphNodeView {
++  readonly id: string;
++  readonly depends_on: readonly string[];
++  readonly status: string;
++  readonly task_id?: string;
++  readonly branch_name?: string;
++  readonly failure_reason?: string;
++}
++
++type Validation =
++  | { readonly ok: true; readonly nodes: readonly SubIssueNode[] }
++  | { readonly ok: false; readonly message: string };
++
++/**
++ * Shape checks only. Graph checks (cycle, dangling edge, duplicate id) are left to
++ * ``validateDag`` inside ``discoverOrchestration`` so there is one definition of a
++ * valid graph for every source.
++ */
++export function validateTaskGraphRequest(body: unknown): Validation {
++  if (!body || typeof body !== 'object') return { ok: false, message: 'Request body must be a JSON object.' };
++  const b = body as Partial<CreateTaskGraphRequest>;
++  if (typeof b.repo !== 'string' || !isValidRepo(b.repo)) {
++    return { ok: false, message: 'repo must be "owner/repo".' };
++  }
++  if (!Array.isArray(b.nodes) || b.nodes.length === 0) {
++    return { ok: false, message: 'nodes must be a non-empty array.' };
++  }
++  if (b.nodes.length > MAX_GRAPH_NODES) {
++    return { ok: false, message: `A graph may have at most ${MAX_GRAPH_NODES} nodes.` };
++  }
++  const out: SubIssueNode[] = [];
++  for (const [i, n] of b.nodes.entries()) {
++    if (!n || typeof n !== 'object') return { ok: false, message: `nodes[${i}] must be an object.` };
++    if (typeof n.id !== 'string' || !NODE_ID_PATTERN.test(n.id)) {
++      return { ok: false, message: `nodes[${i}].id must match ${NODE_ID_PATTERN.source}.` };
++    }
++    if (typeof n.task_description !== 'string' || n.task_description.trim() === '') {
++      return { ok: false, message: `nodes[${i}].task_description is required.` };
++    }
++    if (!isValidTaskDescriptionLength(n.task_description)) {
++      return { ok: false, message: `nodes[${i}].task_description exceeds ${MAX_TASK_DESCRIPTION_LENGTH} characters.` };
++    }
++    if (n.title !== undefined && typeof n.title !== 'string') {
++      return { ok: false, message: `nodes[${i}].title must be a string.` };
++    }
++    const deps = n.depends_on ?? [];
++    if (!Array.isArray(deps) || deps.some((d) => typeof d !== 'string')) {
++      return { ok: false, message: `nodes[${i}].depends_on must be an array of node ids.` };
++    }
++    out.push({
++      id: n.id,
++      // buildChildDescription (orchestration-release.ts) renders "<title>\n\n<description>".
++      title: n.title ?? n.id,
++      description: n.task_description,
++      depends_on: [...new Set(deps)],
++    });
++  }
++  return { ok: true, nodes: out };
++}
++
++/** The graph's identity. Contains the user id, so it is per user. */
++export function graphRef(userId: string, key: string): string {
++  return `api-graph:${userId}:${key}`;
++}
++
++function toView(rows: readonly OrchestrationChildRow[]): TaskGraphNodeView[] {
++  return rows.map((r) => ({
++    id: r.sub_issue_id,
++    depends_on: r.depends_on,
++    status: r.child_status,
++    ...(r.child_task_id && { task_id: r.child_task_id }),
++    ...(r.child_branch_name && { branch_name: r.child_branch_name }),
++    ...(r.failure_reason && { failure_reason: r.failure_reason }),
++  }));
++}
++
++function sameNodeSet(stored: readonly OrchestrationChildRow[], requested: readonly SubIssueNode[]): boolean {
++  // The executor may add one synthetic fan-in node (orchestration-integration-node.ts);
++  // compare only the caller's own nodes.
++  const storedIds = new Set(stored.map((r) => r.sub_issue_id).filter((id) => !id.endsWith('__integration')));
++  return storedIds.size === requested.length && requested.every((n) => storedIds.has(n.id));
++}
++
++/**
++ * Create a task graph and release its roots.
++ *
++ * 201: created. 200: same user + same Idempotency-Key + same node ids (replay).
++ * 400: bad shape or invalid graph. 409: same key reused for a different graph.
++ */
++export async function createTaskGraphCore(
++  body: unknown,
++  ctx: CreateTaskGraphContext,
++  deps: CreateTaskGraphDeps,
++  requestId: string,
++): Promise<APIGatewayProxyResult> {
++  const v = validateTaskGraphRequest(body);
++  if (!v.ok) return errorResponse(400, ErrorCode.VALIDATION_ERROR, v.message, requestId);
++  const { repo } = body as CreateTaskGraphRequest;
++
++  if (ctx.idempotencyKey !== undefined && !isValidIdempotencyKey(ctx.idempotencyKey)) {
++    return errorResponse(400, ErrorCode.VALIDATION_ERROR, 'Invalid Idempotency-Key.', requestId);
++  }
++  const key = ctx.idempotencyKey ?? deps.newKey();
++  const parentRef = graphRef(ctx.userId, key);
++  const orchestrationId = deriveOrchestrationId(parentRef);
++
++  // Replay check BEFORE discoverOrchestration: on an existing graph it would
++  // EXTEND it with any new node ids (the Linear "sub-issue added later" path).
++  // For an API request, the same key with different nodes is a client mistake.
++  const existing = await loadOrchestration(deps.ddb, deps.orchestrationTable, orchestrationId);
++  if (existing) {
++    if (!sameNodeSet(existing.children, v.nodes)) {
++      return errorResponse(409, ErrorCode.DUPLICATE_TASK,
++        'This Idempotency-Key was already used for a different graph.', requestId);
++    }
++    return successResponse(200, { orchestration_id: orchestrationId, repo, nodes: toView(existing.children) }, requestId);
++  }
++
++  const releaseContext: OrchestrationReleaseContext = {
++    platform_user_id: ctx.userId,
++    // No issue tracker behind this graph: channelForSource('api') has no adapter,
++    // so the reconciler skips panel/comment feedback and only gates and releases.
++    channel_source: 'api',
++  };
++
++  const discovery = await discoverOrchestration({
++    ddb: deps.ddb,
++    tableName: deps.orchestrationTable,
++    parentIssueRef: parentRef,
++    credentialsRef: ctx.userId,
++    repo,
++    now: deps.now(),
++    releaseContext,
++    graphSource: declarativeGraphSource(v.nodes),
++  });
++
++  if (discovery.kind === 'rejected') {
++    return errorResponse(400, ErrorCode.VALIDATION_ERROR, discovery.message, requestId);
++  }
++  if (discovery.kind !== 'seeded') {
++    // 'error' (store write failed). 'single_task' and 'extended' cannot happen:
++    // nodes is non-empty and the replay check above ran first.
++    logger.error('Task graph was not seeded', { orchestration_id: orchestrationId, kind: discovery.kind, request_id: requestId });
++    return errorResponse(500, ErrorCode.INTERNAL_ERROR, 'Could not store the task graph. Retry with the same Idempotency-Key.', requestId);
++  }
++
++  // Release layer 0, exactly as the Jira processor does after a seed.
++  const snapshot = await loadOrchestration(deps.ddb, deps.orchestrationTable, orchestrationId);
++  if (!snapshot) {
++    return errorResponse(500, ErrorCode.INTERNAL_ERROR, 'Task graph stored but could not be read back.', requestId);
++  }
++  const now = deps.now();
++  const budget = deps.userConcurrencyTable
++    ? await readConcurrencyBudget(deps.ddb, deps.userConcurrencyTable, ctx.userId, deps.maxConcurrentPerUser ?? 10)
++    : undefined;
++  const results = await releaseReadyChildren(
++    deps.ddb,
++    deps.orchestrationTable,
++    snapshot.children,
++    snapshot.meta.release_context,
++    deps.createTaskCore,
++    now,
++    snapshot.children,
++    'main',
++    budget,
++  );
++  await applyTerminalCreateFailures(deps.ddb, deps.orchestrationTable, orchestrationId, snapshot.children, results, now);
++
++  const fresh = await loadOrchestration(deps.ddb, deps.orchestrationTable, orchestrationId);
++  logger.info('Task graph created', {
++    orchestration_id: orchestrationId,
++    node_count: discovery.childCount,
++    roots: discovery.rootSubIssueIds,
++    request_id: requestId,
++  });
++  return successResponse(201, {
++    orchestration_id: orchestrationId,
++    repo,
++    nodes: toView((fresh ?? snapshot).children),
++  }, requestId);
++}
+diff --git a/cdk/src/stacks/agent.ts b/cdk/src/stacks/agent.ts
+index 68fae9e4..13166c05 100644
+--- a/cdk/src/stacks/agent.ts
++++ b/cdk/src/stacks/agent.ts
+@@ -684,6 +684,8 @@ export class AgentStack extends Stack {
+       traceArtifactsBucket: traceArtifactsBucket.bucket,
+       attachmentsBucket: attachmentsBucket.bucket,
+       userConcurrencyTable: userConcurrencyTable.table,
++      // E1: POST /task-graphs (tasks with depends_on edges).
++      orchestrationTable: orchestrationTable.table,
+       maxConcurrentTasksPerUser,
+       budgetTable: budgetTable.table,
+       // ADR-021: gives the cancel Lambda `lambda:TerminateMicrovm`, scoped to the
+diff --git a/cdk/test/constructs/task-api-task-graphs.test.ts b/cdk/test/constructs/task-api-task-graphs.test.ts
+new file mode 100644
+index 00000000..d7b8513a
+--- /dev/null
++++ b/cdk/test/constructs/task-api-task-graphs.test.ts
+@@ -0,0 +1,68 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++import { App, Stack } from 'aws-cdk-lib';
++import { Match, Template } from 'aws-cdk-lib/assertions';
++import * as dynamodb from 'aws-cdk-lib/aws-dynamodb';
++import { TaskApi } from '../../src/constructs/task-api';
++
++/** E1: POST /task-graphs exists only when the orchestration table is wired. */
++function synth(withOrchestration: boolean): Template {
++  const stack = new Stack(new App(), 'GraphStack');
++  const table = (id: string, pk: string, sk?: string) => new dynamodb.Table(stack, id, {
++    partitionKey: { name: pk, type: dynamodb.AttributeType.STRING },
++    ...(sk && { sortKey: { name: sk, type: dynamodb.AttributeType.STRING } }),
++  });
++  new TaskApi(stack, 'TaskApi', {
++    taskTable: table('TaskTable', 'task_id'),
++    taskEventsTable: table('TaskEventsTable', 'task_id', 'event_id'),
++    userConcurrencyTable: table('UserConcurrencyTable', 'user_id'),
++    ...(withOrchestration && { orchestrationTable: table('OrchestrationTable', 'orchestration_id', 'sub_issue_id') }),
++  });
++  return Template.fromStack(stack);
++}
++
++function graphFn(template: Template): [string, any] | undefined {
++  return Object.entries(template.findResources('AWS::Lambda::Function'))
++    .find(([id]) => id.startsWith('TaskApiCreateTaskGraphFn'));
++}
++
++describe('TaskApi construct — task graphs (E1)', () => {
++  test('no orchestration table -> no route and no function', () => {
++    const template = synth(false);
++    expect(graphFn(template)).toBeUndefined();
++    template.resourcePropertiesCountIs('AWS::ApiGateway::Resource', { PathPart: 'task-graphs' }, 0);
++  });
++
++  test('with the table -> Cognito-protected POST /task-graphs backed by its own function', () => {
++    const template = synth(true);
++    template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'task-graphs' });
++    template.hasResourceProperties('AWS::ApiGateway::Method', {
++      HttpMethod: 'POST',
++      AuthorizationType: 'COGNITO_USER_POOLS',
++      ResourceId: { Ref: Match.stringLikeRegexp('^TaskApitaskgraphs') },
++    });
++    const fn = graphFn(template);
++    expect(fn).toBeDefined();
++    const env = fn![1].Properties.Environment.Variables;
++    expect(env.ORCHESTRATION_TABLE_NAME).toBeDefined();
++    expect(env.USER_CONCURRENCY_TABLE_NAME).toBeDefined();
++    expect(env.MAX_CONCURRENT_TASKS_PER_USER).toBe('10');
++  });
++});
+diff --git a/cdk/test/handlers/create-task-graph.test.ts b/cdk/test/handlers/create-task-graph.test.ts
+new file mode 100644
+index 00000000..16d627fd
+--- /dev/null
++++ b/cdk/test/handlers/create-task-graph.test.ts
+@@ -0,0 +1,321 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++/**
++ * E1 (take-home): POST /v1/task-graphs end to end, through the REAL executor.
++ *
++ * What is real here: create-task-graph handler + core, discoverOrchestration,
++ * validateDag, seedOrchestration, loadOrchestration, releaseReadyChildren /
++ * releaseChild (flip-then-create), selectBaseBranch, and the TaskTable-stream
++ * reconciler handler (orchestration-reconciler.ts) that releases B when A ends.
++ *
++ * What is faked: DynamoDB (an in-memory table with real conditional writes,
++ * test/handlers/support/in-memory-ddb.ts) and createTaskCore (records each call
++ * and honours its idempotency key, as the real one does). The task's own run
++ * (agent, PR) is outside this test: we feed the reconciler the TaskTable stream
++ * record the agent's terminal write would produce.
++ */
++
++import type { APIGatewayProxyEvent, DynamoDBRecord, DynamoDBStreamEvent } from 'aws-lambda';
++// eslint-disable-next-line import-x/order -- the jest.mock factories below need the store before the handlers are imported
++import { InMemoryDdb } from './support/in-memory-ddb';
++
++const store = new InMemoryDdb({
++  OrchestrationTable: { pk: 'orchestration_id', sk: 'sub_issue_id', indexes: { ChildTaskIndex: 'child_task_id' } },
++  UserConcurrency: { pk: 'user_id' },
++});
++
++jest.mock('@aws-sdk/client-dynamodb', () => ({ DynamoDBClient: jest.fn(() => ({})) }));
++jest.mock('@aws-sdk/lib-dynamodb', () => ({
++  DynamoDBDocumentClient: { from: jest.fn(() => ({ send: (c: unknown) => store.send(c as never) })) },
++  GetCommand: jest.fn((input: unknown) => ({ _type: 'Get', input })),
++  PutCommand: jest.fn((input: unknown) => ({ _type: 'Put', input })),
++  QueryCommand: jest.fn((input: unknown) => ({ _type: 'Query', input })),
++  UpdateCommand: jest.fn((input: unknown) => ({ _type: 'Update', input })),
++  BatchWriteCommand: jest.fn((input: unknown) => ({ _type: 'BatchWrite', input })),
++  BatchGetCommand: jest.fn((input: unknown) => ({ _type: 'BatchGet', input })),
++}));
++
++/** Fake createTaskCore: one task per idempotency key, like the real one. */
++interface CreatedTask { taskId: string; branch: string; body: any; ctx: any }
++const created: CreatedTask[] = [];
++const byKey = new Map<string, CreatedTask>();
++/**
++ * The real createTaskCore dedupes by idempotency key through an eventually
++ * consistent GSI read (see the EXACTLY-ONCE comment in orchestration-release.ts),
++ * so two racing creates can both miss each other. Set false to model that
++ * window and prove the row claim alone prevents a double start.
++ */
++let keyDedupeSeesPriorWrites = true;
++const createTaskCoreFake = jest.fn(async (body: any, ctx: any) => {
++  const prior = keyDedupeSeesPriorWrites && ctx.idempotencyKey ? byKey.get(ctx.idempotencyKey) : undefined;
++  if (prior) {
++    return { statusCode: 200, body: JSON.stringify({ data: { task_id: prior.taskId, branch_name: prior.branch } }) };
++  }
++  const taskId = `TASK${String(created.length + 1).padStart(3, '0')}`;
++  const t = { taskId, branch: `bgagent/${taskId}/work`, body, ctx };
++  created.push(t);
++  if (ctx.idempotencyKey) byKey.set(ctx.idempotencyKey, t);
++  return { statusCode: 201, body: JSON.stringify({ data: { task_id: taskId, branch_name: t.branch } }) };
++});
++jest.mock('../../src/handlers/shared/create-task-core', () => ({
++  createTaskCore: (...args: unknown[]) => (createTaskCoreFake as any)(...args),
++}));
++// The reconciler's cost and scoreboard steps are not part of E1.
++jest.mock('../../src/handlers/budget-rollup', () => ({ rollupTaskCost: jest.fn(async () => false) }));
++jest.mock('../../src/handlers/scoreboard-metrics', () => ({ publishTaskMetrics: jest.fn(async () => false) }));
++jest.mock('../../src/handlers/shared/logger', () => ({ logger: { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() } }));
++
++process.env.ORCHESTRATION_TABLE_NAME = 'OrchestrationTable';
++process.env.TASK_TABLE_NAME = 'TaskTable';
++
++import { handler as createGraph } from '../../src/handlers/create-task-graph';
++import { handler as reconcile } from '../../src/handlers/orchestration-reconciler';
++import { validateTaskGraphRequest } from '../../src/handlers/shared/create-task-graph-core';
++
++let seq = 0;
++
++function apiEvent(body: unknown, opts: { user?: string | null; key?: string } = {}): APIGatewayProxyEvent {
++  const user = opts.user === undefined ? 'user-1' : opts.user;
++  return {
++    body: typeof body === 'string' ? body : JSON.stringify(body),
++    headers: opts.key ? { 'Idempotency-Key': opts.key } : {},
++    requestContext: { authorizer: user ? { claims: { sub: user } } : {} },
++  } as unknown as APIGatewayProxyEvent;
++}
++
++/** The TaskTable stream record the agent's terminal write produces. */
++function terminal(task: CreatedTask, status: string, buildPassed?: boolean): DynamoDBRecord {
++  seq += 1;
++  return {
++    eventName: 'MODIFY',
++    dynamodb: {
++      SequenceNumber: String(seq),
++      NewImage: {
++        task_id: { S: task.taskId },
++        status: { S: status },
++        ...(buildPassed !== undefined && { build_passed: { BOOL: buildPassed } }),
++        channel_metadata: {
++          M: {
++            orchestration_id: { S: task.ctx.channelMetadata.orchestration_id },
++            orchestration_sub_issue_id: { S: task.ctx.channelMetadata.orchestration_sub_issue_id },
++          },
++        },
++      },
++    },
++  } as DynamoDBRecord;
++}
++
++const stream = (...records: DynamoDBRecord[]): DynamoDBStreamEvent => ({ Records: records });
++const taskFor = (node: string): CreatedTask[] => created.filter((t) => t.ctx.channelMetadata.orchestration_sub_issue_id === node);
++// Node rows only: the meta row's sort key is '#meta' and marker rows also contain '#'.
++const rows = () => store.items('OrchestrationTable').filter((r) => !String(r.sub_issue_id).includes('#'));
++const statusOf = (node: string) => rows().find((r) => r.sub_issue_id === node)?.child_status;
++
++const chain = {
++  repo: 'acme/orders',
++  nodes: [
++    { id: 'add-column', task_description: 'Add a nullable discount_code column to the orders table.' },
++    { id: 'add-endpoint', task_description: 'Add GET /orders/{id}/discount that reads the new column.', depends_on: ['add-column'] },
++  ],
++};
++
++beforeEach(() => {
++  (store as any).tables.clear();
++  created.length = 0;
++  byKey.clear();
++  keyDedupeSeesPriorWrites = true;
++  createTaskCoreFake.mockClear();
++});
++
++describe('POST /v1/task-graphs: request checks', () => {
++  test('401 without a verified user', async () => {
++    const res = await createGraph(apiEvent(chain, { user: null }));
++    expect(res.statusCode).toBe(401);
++  });
++
++  test('400 on invalid JSON', async () => {
++    const res = await createGraph(apiEvent('{not json'));
++    expect(res.statusCode).toBe(400);
++  });
++
++  test.each([
++    [{ repo: 'not-a-repo', nodes: chain.nodes }, 'repo'],
++    [{ repo: 'a/b', nodes: [] }, 'non-empty'],
++    [{ repo: 'a/b', nodes: [{ id: 'has space', task_description: 'x' }] }, 'id'],
++    [{ repo: 'a/b', nodes: [{ id: 'a__integration', task_description: 'x' }] }, 'id'],
++    [{ repo: 'a/b', nodes: [{ id: 'a', task_description: '' }] }, 'task_description'],
++    [{ repo: 'a/b', nodes: [{ id: 'a', task_description: 'x', depends_on: 'b' }] }, 'depends_on'],
++    [{ repo: 'a/b', nodes: Array.from({ length: 21 }, (_, i) => ({ id: `n${i}`, task_description: 'x' })) }, 'at most'],
++  ])('shape check rejects %j', (body, fragment) => {
++    const v = validateTaskGraphRequest(body);
++    expect(v.ok).toBe(false);
++    expect(!v.ok && v.message).toContain(fragment);
++  });
++
++  test('a cycle (A needs B, B needs A) is rejected and nothing is stored', async () => {
++    const res = await createGraph(apiEvent({
++      repo: 'acme/orders',
++      nodes: [
++        { id: 'a', task_description: 'A', depends_on: ['b'] },
++        { id: 'b', task_description: 'B', depends_on: ['a'] },
++      ],
++    }));
++    expect(res.statusCode).toBe(400);
++    expect(store.items('OrchestrationTable')).toHaveLength(0);
++    expect(createTaskCoreFake).not.toHaveBeenCalled();
++  });
++
++  test('a dependency on an unknown id is rejected and nothing is stored', async () => {
++    const res = await createGraph(apiEvent({
++      repo: 'acme/orders',
++      nodes: [{ id: 'b', task_description: 'B', depends_on: ['task-of-someone-else'] }],
++    }));
++    expect(res.statusCode).toBe(400);
++    expect(store.items('OrchestrationTable')).toHaveLength(0);
++  });
++});
++
++describe('POST /v1/task-graphs: A then B', () => {
++  test('only A starts; B waits as blocked', async () => {
++    const res = await createGraph(apiEvent(chain));
++    expect(res.statusCode).toBe(201);
++    const data = JSON.parse(res.body).data;
++    expect(data.nodes.find((n: any) => n.id === 'add-column')).toMatchObject({ status: 'released', task_id: 'TASK001' });
++    expect(data.nodes.find((n: any) => n.id === 'add-endpoint')).toMatchObject({ status: 'blocked' });
++
++    expect(created).toHaveLength(1);
++    const a = created[0];
++    expect(a.ctx.userId).toBe('user-1');
++    expect(a.ctx.channelSource).toBe('api');
++    expect(a.body.task_description).toContain('Add a nullable discount_code column');
++    // A root starts from the default branch: no stacking hint.
++    expect(a.ctx.channelMetadata.orchestration_base_branch).toBeUndefined();
++  });
++
++  test('A completes with a green build -> B starts FROM A\'s BRANCH', async () => {
++    await createGraph(apiEvent(chain));
++    const [a] = taskFor('add-column');
++
++    const out = await reconcile(stream(terminal(a, 'COMPLETED', true)));
++    expect(out.batchItemFailures).toEqual([]);
++
++    const [b] = taskFor('add-endpoint');
++    expect(b).toBeDefined();
++    expect(b.ctx.channelMetadata.orchestration_base_branch).toBe(a.branch);
++    expect(statusOf('add-column')).toBe('succeeded');
++    expect(statusOf('add-endpoint')).toBe('released');
++  });
++
++  test('the same stream record delivered twice starts B once', async () => {
++    await createGraph(apiEvent(chain));
++    const [a] = taskFor('add-column');
++    const rec = terminal(a, 'COMPLETED', true);
++
++    await reconcile(stream(rec));
++    await reconcile(stream(rec));
++
++    expect(taskFor('add-endpoint')).toHaveLength(1);
++  });
++
++  test('two reconcilers racing on A\'s completion start B once, even if the create-time dedupe misses', async () => {
++    await createGraph(apiEvent(chain));
++    const [a] = taskFor('add-column');
++    keyDedupeSeesPriorWrites = false;
++
++    // eslint-disable-next-line @cdklabs/promiseall-no-unbounded-parallelism -- exactly two, on purpose
++    await Promise.all([
++      reconcile(stream(terminal(a, 'COMPLETED', true))),
++      reconcile(stream(terminal(a, 'COMPLETED', true))),
++    ]);
++
++    expect(taskFor('add-endpoint')).toHaveLength(1);
++  });
++
++  test.each([
++    ['FAILED', undefined],
++    ['CANCELLED', undefined],
++    ['TIMED_OUT', undefined],
++    // PR opened but the build is red: not "finished" for a dependent.
++    ['COMPLETED', false],
++  ])('A ends %s (build_passed=%s) -> B is skipped and never created', async (status, build) => {
++    await createGraph(apiEvent(chain));
++    const [a] = taskFor('add-column');
++
++    await reconcile(stream(terminal(a, status, build)));
++
++    expect(taskFor('add-endpoint')).toHaveLength(0);
++    expect(statusOf('add-column')).toBe('failed');
++    expect(statusOf('add-endpoint')).toBe('skipped');
++  });
++});
++
++describe('POST /v1/task-graphs: diamond (C needs A and B)', () => {
++  const diamond = {
++    repo: 'acme/orders',
++    nodes: [
++      { id: 'a', task_description: 'A' },
++      { id: 'b', task_description: 'B' },
++      { id: 'c', task_description: 'C', depends_on: ['a', 'b'] },
++    ],
++  };
++
++  test('C waits for both, then starts with both branches to merge', async () => {
++    await createGraph(apiEvent(diamond));
++    expect(created.map((t) => t.ctx.channelMetadata.orchestration_sub_issue_id).sort()).toEqual(['a', 'b']);
++    const [a] = taskFor('a');
++    const [b] = taskFor('b');
++
++    await reconcile(stream(terminal(a, 'COMPLETED', true)));
++    expect(taskFor('c')).toHaveLength(0);
++
++    await reconcile(stream(terminal(b, 'COMPLETED', true)));
++    const [c] = taskFor('c');
++    expect(c).toBeDefined();
++    // N predecessors: branch off the default branch and merge every predecessor (selectBaseBranch).
++    expect(JSON.parse(c.ctx.channelMetadata.orchestration_merge_branches).sort()).toEqual([a.branch, b.branch].sort());
++  });
++});
++
++describe('POST /v1/task-graphs: idempotency and ownership', () => {
++  test('same user + same key + same nodes -> 200 replay, nothing new is started', async () => {
++    const first = await createGraph(apiEvent(chain, { key: 'graph-1' }));
++    const again = await createGraph(apiEvent(chain, { key: 'graph-1' }));
++    expect(first.statusCode).toBe(201);
++    expect(again.statusCode).toBe(200);
++    expect(JSON.parse(again.body).data.orchestration_id).toBe(JSON.parse(first.body).data.orchestration_id);
++    expect(created).toHaveLength(1);
++  });
++
++  test('same key reused for a different graph -> 409, the stored graph is unchanged', async () => {
++    await createGraph(apiEvent(chain, { key: 'graph-1' }));
++    const res = await createGraph(apiEvent({ repo: 'acme/orders', nodes: [{ id: 'other', task_description: 'x' }] }, { key: 'graph-1' }));
++    expect(res.statusCode).toBe(409);
++    expect(rows().map((r) => r.sub_issue_id).sort()).toEqual(['add-column', 'add-endpoint']);
++  });
++
++  test('two users with the same key get two separate graphs', async () => {
++    const r1 = await createGraph(apiEvent(chain, { user: 'user-1', key: 'k' }));
++    const r2 = await createGraph(apiEvent(chain, { user: 'user-2', key: 'k' }));
++    expect(r1.statusCode).toBe(201);
++    expect(r2.statusCode).toBe(201);
++    expect(JSON.parse(r1.body).data.orchestration_id).not.toBe(JSON.parse(r2.body).data.orchestration_id);
++    expect(created.map((t) => t.ctx.userId).sort()).toEqual(['user-1', 'user-2']);
++  });
++});
+diff --git a/cdk/test/handlers/support/in-memory-ddb.ts b/cdk/test/handlers/support/in-memory-ddb.ts
+new file mode 100644
+index 00000000..76379eab
+--- /dev/null
++++ b/cdk/test/handlers/support/in-memory-ddb.ts
+@@ -0,0 +1,231 @@
++/**
++ *  MIT No Attribution
++ *
++ *  Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
++ *
++ *  Permission is hereby granted, free of charge, to any person obtaining a copy of
++ *  the Software without restriction, including without limitation the rights to
++ *  use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of
++ *  the Software, and to permit persons to whom the Software is furnished to do so.
++ *
++ *  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++ *  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++ *  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++ *  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++ *  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++ *  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ *  SOFTWARE.
++ */
++
++/**
++ * A small in-memory stand-in for the DynamoDB Document client, for tests that
++ * need REAL conditional-write behaviour (who wins a race, what a replay does)
++ * rather than a mock that returns canned answers.
++ *
++ * It understands only what the orchestration code sends: Get, Put, BatchWrite,
++ * BatchGet, Query (on the table key or on a GSI hash key), and Update with
++ * `SET a = :v, ...` / `REMOVE a, ...` and conditions built from `=`, `IN (...)`,
++ * `attribute_exists`, `attribute_not_exists`, `AND`, `OR` and parentheses.
++ * Anything else throws, so a test fails loudly instead of passing on a guess.
++ *
++ * Each call yields to the event loop first (`await Promise.resolve()`), so two
++ * concurrent callers interleave at every DynamoDB call, as they would in AWS.
++ * A single call is atomic, as a single DynamoDB request is.
++ *
++ * Commands arrive in the shape the tests' `jest.mock('@aws-sdk/lib-dynamodb')`
++ * builds: `{ _type: 'Update', input }`.
++ */
++
++type Item = Record<string, unknown>;
++interface Command { readonly _type: string; readonly input: Record<string, any> }
++
++export interface TableKeySchema {
++  readonly pk: string;
++  readonly sk?: string;
++  /** GSI name -> hash key attribute. */
++  readonly indexes?: Record<string, string>;
++}
++
++export class ConditionalCheckFailed extends Error {
++  public override readonly name = 'ConditionalCheckFailedException';
++}
++
++export class InMemoryDdb {
++  private readonly tables = new Map<string, Map<string, Item>>();
++  public readonly calls: Command[] = [];
++
++  constructor(private readonly schemas: Record<string, TableKeySchema>) {}
++
++  /** Every item of a table (copies). */
++  items(table: string): Item[] {
++    return [...(this.tables.get(table)?.values() ?? [])].map((i) => structuredClone(i));
++  }
++
++  put(table: string, item: Item): void {
++    this.table(table).set(this.keyOf(table, item), structuredClone(item));
++  }
++
++  send = async (cmd: Command): Promise<any> => {
++    await Promise.resolve();
++    this.calls.push(cmd);
++    const i = cmd.input;
++    switch (cmd._type) {
++      case 'Get': {
++        const it = this.table(i.TableName).get(this.keyOf(i.TableName, i.Key));
++        return { Item: it ? structuredClone(it) : undefined };
++      }
++      case 'Put': {
++        const k = this.keyOf(i.TableName, i.Item);
++        const cur = this.table(i.TableName).get(k);
++        if (i.ConditionExpression && !evalCondition(i.ConditionExpression, cur, i.ExpressionAttributeValues, i.ExpressionAttributeNames)) {
++          throw new ConditionalCheckFailed('condition failed');
++        }
++        this.table(i.TableName).set(k, structuredClone(i.Item));
++        return {};
++      }
++      case 'BatchWrite': {
++        for (const [table, reqs] of Object.entries(i.RequestItems as Record<string, any[]>)) {
++          for (const r of reqs) {
++            if (!r.PutRequest) throw new Error('InMemoryDdb: only PutRequest is supported in BatchWrite');
++            this.table(table).set(this.keyOf(table, r.PutRequest.Item), structuredClone(r.PutRequest.Item));
++          }
++        }
++        return { UnprocessedItems: {} };
++      }
++      case 'BatchGet': {
++        const Responses: Record<string, Item[]> = {};
++        for (const [table, req] of Object.entries(i.RequestItems as Record<string, any>)) {
++          Responses[table] = (req.Keys as Item[])
++            .map((k) => this.table(table).get(this.keyOf(table, k)))
++            .filter((x): x is Item => !!x)
++            .map((x) => structuredClone(x));
++        }
++        return { Responses };
++      }
++      case 'Query': return this.query(i);
++      case 'Update': return this.update(i);
++      default: throw new Error(`InMemoryDdb: unsupported command ${cmd._type}`);
++    }
++  };
++
++  private table(name: string): Map<string, Item> {
++    if (!this.schemas[name]) throw new Error(`InMemoryDdb: unknown table ${name}`);
++    let t = this.tables.get(name);
++    if (!t) { t = new Map(); this.tables.set(name, t); }
++    return t;
++  }
++
++  private keyOf(table: string, item: Item): string {
++    const s = this.schemas[table];
++    if (!s) throw new Error(`InMemoryDdb: unknown table ${table}`);
++    return JSON.stringify([item[s.pk], s.sk ? item[s.sk] : null]);
++  }
++
++  private query(i: Record<string, any>): any {
++    const m = /^\s*(#?\w+)\s*=\s*(:\w+)\s*$/.exec(i.KeyConditionExpression ?? '');
++    if (!m) throw new Error(`InMemoryDdb: unsupported KeyConditionExpression ${i.KeyConditionExpression}`);
++    const attr = resolveName(m[1], i.ExpressionAttributeNames);
++    const schema = this.schemas[i.TableName];
++    const expected = i.IndexName ? schema.indexes?.[i.IndexName] : schema.pk;
++    if (attr !== expected) throw new Error(`InMemoryDdb: query on ${attr} does not match key ${expected}`);
++    const value = i.ExpressionAttributeValues[m[2]];
++    let items = [...this.table(i.TableName).values()].filter((it) => it[attr] === value);
++    if (i.Limit) items = items.slice(0, i.Limit);
++    return { Items: items.map((x) => structuredClone(x)) };
++  }
++
++  private update(i: Record<string, any>): any {
++    const t = this.table(i.TableName);
++    const k = this.keyOf(i.TableName, i.Key);
++    const cur = t.get(k);
++    if (i.ConditionExpression && !evalCondition(i.ConditionExpression, cur, i.ExpressionAttributeValues, i.ExpressionAttributeNames)) {
++      throw new ConditionalCheckFailed('condition failed');
++    }
++    const next: Item = { ...(cur ?? i.Key) };
++    applyUpdate(i.UpdateExpression, next, i.ExpressionAttributeValues ?? {}, i.ExpressionAttributeNames);
++    t.set(k, next);
++    return { Attributes: structuredClone(next) };
++  }
++}
++
++function resolveName(token: string, names?: Record<string, string>): string {
++  if (token.startsWith('#')) {
++    const n = names?.[token];
++    if (!n) throw new Error(`InMemoryDdb: missing ExpressionAttributeNames for ${token}`);
++    return n;
++  }
++  return token;
++}
++
++function applyUpdate(expr: string, item: Item, values: Record<string, unknown>, names?: Record<string, string>): void {
++  const re = /\b(SET|REMOVE)\b/g;
++  const parts: Array<{ kw: string; body: string }> = [];
++  let m: RegExpExecArray | null;
++  const marks: Array<{ kw: string; at: number; end: number }> = [];
++  while ((m = re.exec(expr)) !== null) marks.push({ kw: m[1], at: m.index, end: re.lastIndex });
++  if (marks.length === 0) throw new Error(`InMemoryDdb: unsupported UpdateExpression ${expr}`);
++  marks.forEach((mk, idx) => parts.push({ kw: mk.kw, body: expr.slice(mk.end, marks[idx + 1]?.at ?? expr.length) }));
++  for (const p of parts) {
++    for (const clause of p.body.split(',').map((s) => s.trim()).filter(Boolean)) {
++      if (p.kw === 'SET') {
++        const a = /^(#?\w+)\s*=\s*(:\w+)$/.exec(clause);
++        if (!a) throw new Error(`InMemoryDdb: unsupported SET clause ${clause}`);
++        if (!(a[2] in values)) throw new Error(`InMemoryDdb: missing value ${a[2]}`);
++        item[resolveName(a[1], names)] = structuredClone(values[a[2]]);
++      } else {
++        delete item[resolveName(clause, names)];
++      }
++    }
++  }
++}
++
++/** Recursive-descent evaluator for the condition subset described above. */
++export function evalCondition(
++  expr: string, item: Item | undefined, values: Record<string, unknown> = {}, names?: Record<string, string>,
++): boolean {
++  const tokens = expr.match(/\(|\)|,|=|<>|[#:]?\w+/g) ?? [];
++  let pos = 0;
++  const peek = (): string | undefined => tokens[pos];
++  const next = (): string => {
++    const t = tokens[pos++];
++    if (t === undefined) throw new Error(`InMemoryDdb: unexpected end of ${expr}`);
++    return t;
++  };
++  const expect = (t: string): void => { if (next() !== t) throw new Error(`InMemoryDdb: expected ${t} in ${expr}`); };
++  const operand = (tok: string): unknown => (tok.startsWith(':') ? values[tok] : item?.[resolveName(tok, names)]);
++
++  const primary = (): boolean => {
++    const t = next();
++    if (t === '(') { const v = orExpr(); expect(')'); return v; }
++    if (t === 'attribute_exists' || t === 'attribute_not_exists') {
++      expect('('); const attr = resolveName(next(), names); expect(')');
++      const has = item !== undefined && item[attr] !== undefined;
++      return t === 'attribute_exists' ? has : !has;
++    }
++    const left = operand(t);
++    const op = next();
++    if (op === '=') return left === operand(next());
++    if (op === '<>') return left !== operand(next());
++    if (op === 'IN') {
++      expect('(');
++      const opts: unknown[] = [operand(next())];
++      while (peek() === ',') { next(); opts.push(operand(next())); }
++      expect(')');
++      return opts.includes(left);
++    }
++    throw new Error(`InMemoryDdb: unsupported operator ${op} in ${expr}`);
++  };
++  const andExpr = (): boolean => {
++    let v = primary();
++    while (peek() === 'AND') { next(); const r = primary(); v = v && r; }
++    return v;
++  };
++  const orExpr = (): boolean => {
++    let v = andExpr();
++    while (peek() === 'OR') { next(); const r = andExpr(); v = v || r; }
++    return v;
++  };
++  const result = orExpr();
++  if (pos !== tokens.length) throw new Error(`InMemoryDdb: trailing tokens in ${expr}`);
++  return result;
++}
+-- 
+2.43.0
+

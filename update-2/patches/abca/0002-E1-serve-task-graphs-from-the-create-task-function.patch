@@ -1,0 +1,200 @@
+From 579318d52b5d4a310891cb36df51f17f7a3faaba Mon Sep 17 00:00:00 2001
+From: Avish Santhosh <127723689+RiverburnCruiser@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 06:54:40 +0000
+Subject: [PATCH 2/3] E1: serve /task-graphs from the create-task function
+
+A Lambda of its own pushed the root stack past CloudFormation's resource
+ceiling (test/stacks/microvm-managed-image-nag.test.ts: 491 > 490).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Mm3XtHkQ2uDFvbZta3vwEC
+---
+ cdk/src/constructs/task-api.ts                | 54 ++++++-------------
+ cdk/src/handlers/create-task.ts               |  4 ++
+ .../constructs/task-api-task-graphs.test.ts   | 24 ++++++---
+ cdk/test/handlers/create-task-graph.test.ts   |  9 ++++
+ 4 files changed, 44 insertions(+), 47 deletions(-)
+
+diff --git a/cdk/src/constructs/task-api.ts b/cdk/src/constructs/task-api.ts
+index eeaaaf24..4feee3f7 100644
+--- a/cdk/src/constructs/task-api.ts
++++ b/cdk/src/constructs/task-api.ts
+@@ -871,43 +871,20 @@ export class TaskApi extends Construct {
+     }
+ 
+     // --- Task graphs (E1): tasks that run one after another, with dependencies ---
+-    // Same checks as POST /tasks (each node goes through createTaskCore), so the
+-    // same grants, plus the orchestration table and the concurrency counter it
+-    // reads to throttle the first release. No attachments on this route.
+-    let createTaskGraphFn: lambda.NodejsFunction | undefined;
++    // Served by the create-task function itself (create-task.ts routes the
++    // /task-graphs resource to create-task-graph.ts). A function of its own
++    // would add 3 resources (function, role, policy) to a root stack that is
++    // already at CloudFormation's 500-resource ceiling less the 10 kept spare
++    // (test/stacks/agent-microvm-security.test.ts fails at 491). Each node
++    // goes through createTaskCore, so the existing grants already cover it;
++    // only the orchestration table and the concurrency counter are added.
+     if (props.orchestrationTable) {
+-      const graphEnv: Record<string, string> = {
+-        ...createTaskEnv,
+-        ORCHESTRATION_TABLE_NAME: props.orchestrationTable.tableName,
+-        MAX_CONCURRENT_TASKS_PER_USER: maxConcurrentTasksPerUser,
+-      };
+-      if (props.userConcurrencyTable) graphEnv.USER_CONCURRENCY_TABLE_NAME = props.userConcurrencyTable.tableName;
+-      createTaskGraphFn = new lambda.NodejsFunction(this, 'CreateTaskGraphFn', {
+-        entry: path.join(handlersDir, 'create-task-graph.ts'),
+-        handler: 'handler',
+-        runtime: Runtime.NODEJS_24_X,
+-        architecture: Architecture.ARM_64,
+-        environment: graphEnv,
+-        bundling: commonBundling,
+-        timeout: Duration.seconds(API_HANDLER_TIMEOUT_SECONDS),
+-      });
+-      props.orchestrationTable.grantReadWriteData(createTaskGraphFn);
+-      props.taskTable.grantReadWriteData(createTaskGraphFn);
+-      props.taskEventsTable.grantReadWriteData(createTaskGraphFn);
+-      if (props.userConcurrencyTable) props.userConcurrencyTable.grantReadData(createTaskGraphFn);
+-      if (props.repoTable) props.repoTable.grantReadData(createTaskGraphFn);
+-      if (props.budgetTable) props.budgetTable.grantReadData(createTaskGraphFn);
+-      if (props.orchestratorFunctionArn) {
+-        createTaskGraphFn.addToRolePolicy(new iam.PolicyStatement({
+-          actions: ['lambda:InvokeFunction'],
+-          resources: [props.orchestratorFunctionArn],
+-        }));
+-      }
+-      if (props.guardrailId) {
+-        createTaskGraphFn.addToRolePolicy(new iam.PolicyStatement({
+-          actions: ['bedrock:ApplyGuardrail'],
+-          resources: [Stack.of(this).formatArn({ service: 'bedrock', resource: 'guardrail', resourceName: props.guardrailId })],
+-        }));
++      createTaskFn.addEnvironment('ORCHESTRATION_TABLE_NAME', props.orchestrationTable.tableName);
++      createTaskFn.addEnvironment('MAX_CONCURRENT_TASKS_PER_USER', maxConcurrentTasksPerUser);
++      props.orchestrationTable.grantReadWriteData(createTaskFn);
++      if (props.userConcurrencyTable) {
++        createTaskFn.addEnvironment('USER_CONCURRENCY_TABLE_NAME', props.userConcurrencyTable.tableName);
++        props.userConcurrencyTable.grantReadData(createTaskFn);
+       }
+     }
+ 
+@@ -969,7 +946,6 @@ export class TaskApi extends Construct {
+     // Collect all Lambda functions for cdk-nag suppressions
+     const allFunctions: lambda.NodejsFunction[] = [createTaskFn, getTaskFn, listTasksFn, cancelTaskFn, getTaskEventsFn, getTaskReplayFn];
+     if (confirmUploadsFn) allFunctions.push(confirmUploadsFn);
+-    if (createTaskGraphFn) allFunctions.push(createTaskGraphFn);
+ 
+     // Every `LambdaIntegration` below passes `allowTestInvoke: false`, dropping the
+     // second `AWS::Lambda::Permission` per method that CDK emits by default for the
+@@ -984,9 +960,9 @@ export class TaskApi extends Construct {
+     tasks.addMethod('POST', new apigw.LambdaIntegration(createTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+     tasks.addMethod('GET', new apigw.LambdaIntegration(listTasksFn, { allowTestInvoke: false }), cognitoAuthOptions);
+ 
+-    if (createTaskGraphFn) {
++    if (props.orchestrationTable) {
+       this.api.root.addResource('task-graphs')
+-        .addMethod('POST', new apigw.LambdaIntegration(createTaskGraphFn, { allowTestInvoke: false }), cognitoAuthOptions);
++        .addMethod('POST', new apigw.LambdaIntegration(createTaskFn, { allowTestInvoke: false }), cognitoAuthOptions);
+     }
+ 
+     const taskById = tasks.addResource('{task_id}');
+diff --git a/cdk/src/handlers/create-task.ts b/cdk/src/handlers/create-task.ts
+index 268fd68a..6f977ab3 100644
+--- a/cdk/src/handlers/create-task.ts
++++ b/cdk/src/handlers/create-task.ts
+@@ -19,6 +19,7 @@
+ 
+ import type { APIGatewayProxyEvent, APIGatewayProxyResult } from 'aws-lambda';
+ import { ulid } from 'ulid';
++import { handler as createTaskGraphHandler } from './create-task-graph';
+ import { createTaskCore } from './shared/create-task-core';
+ import { buildChannelMetadata, extractUserGroups, extractUserId } from './shared/gateway';
+ import { logger } from './shared/logger';
+@@ -30,6 +31,9 @@ import { parseBody } from './shared/validation';
+  * POST /v1/tasks — Create a new task (Cognito-authenticated).
+  */
+ export async function handler(event: APIGatewayProxyEvent): Promise<APIGatewayProxyResult> {
++  // E1: POST /v1/task-graphs shares this function (see constructs/task-api.ts for why).
++  if (event.resource === '/task-graphs') return createTaskGraphHandler(event);
++
+   const requestId = ulid();
+ 
+   try {
+diff --git a/cdk/test/constructs/task-api-task-graphs.test.ts b/cdk/test/constructs/task-api-task-graphs.test.ts
+index d7b8513a..f2258308 100644
+--- a/cdk/test/constructs/task-api-task-graphs.test.ts
++++ b/cdk/test/constructs/task-api-task-graphs.test.ts
+@@ -38,19 +38,21 @@ function synth(withOrchestration: boolean): Template {
+   return Template.fromStack(stack);
+ }
+ 
+-function graphFn(template: Template): [string, any] | undefined {
+-  return Object.entries(template.findResources('AWS::Lambda::Function'))
+-    .find(([id]) => id.startsWith('TaskApiCreateTaskGraphFn'));
++function createTaskFn(template: Template): [string, any] {
++  const fn = Object.entries(template.findResources('AWS::Lambda::Function'))
++    .find(([id]) => id.startsWith('TaskApiCreateTaskFn'));
++  expect(fn).toBeDefined();
++  return fn!;
+ }
+ 
+ describe('TaskApi construct — task graphs (E1)', () => {
+   test('no orchestration table -> no route and no function', () => {
+     const template = synth(false);
+-    expect(graphFn(template)).toBeUndefined();
++    expect(createTaskFn(template)[1].Properties.Environment.Variables.ORCHESTRATION_TABLE_NAME).toBeUndefined();
+     template.resourcePropertiesCountIs('AWS::ApiGateway::Resource', { PathPart: 'task-graphs' }, 0);
+   });
+ 
+-  test('with the table -> Cognito-protected POST /task-graphs backed by its own function', () => {
++  test('with the table -> Cognito-protected POST /task-graphs served by the create-task function, no new function', () => {
+     const template = synth(true);
+     template.hasResourceProperties('AWS::ApiGateway::Resource', { PathPart: 'task-graphs' });
+     template.hasResourceProperties('AWS::ApiGateway::Method', {
+@@ -58,9 +60,15 @@ describe('TaskApi construct — task graphs (E1)', () => {
+       AuthorizationType: 'COGNITO_USER_POOLS',
+       ResourceId: { Ref: Match.stringLikeRegexp('^TaskApitaskgraphs') },
+     });
+-    const fn = graphFn(template);
+-    expect(fn).toBeDefined();
+-    const env = fn![1].Properties.Environment.Variables;
++    const [fnId, fn] = createTaskFn(template);
++    template.hasResourceProperties('AWS::ApiGateway::Method', {
++      HttpMethod: 'POST',
++      ResourceId: { Ref: Match.stringLikeRegexp('^TaskApitaskgraphs') },
++      Integration: { Uri: { 'Fn::Join': ['', Match.arrayWith([{ 'Fn::GetAtt': [fnId, 'Arn'] }])] } },
++    });
++    expect(Object.keys(synth(true).findResources('AWS::Lambda::Function')))
++      .toHaveLength(Object.keys(synth(false).findResources('AWS::Lambda::Function')).length);
++    const env = fn.Properties.Environment.Variables;
+     expect(env.ORCHESTRATION_TABLE_NAME).toBeDefined();
+     expect(env.USER_CONCURRENCY_TABLE_NAME).toBeDefined();
+     expect(env.MAX_CONCURRENT_TASKS_PER_USER).toBe('10');
+diff --git a/cdk/test/handlers/create-task-graph.test.ts b/cdk/test/handlers/create-task-graph.test.ts
+index 16d627fd..2554c1cf 100644
+--- a/cdk/test/handlers/create-task-graph.test.ts
++++ b/cdk/test/handlers/create-task-graph.test.ts
+@@ -85,6 +85,7 @@ jest.mock('../../src/handlers/shared/logger', () => ({ logger: { info: jest.fn()
+ process.env.ORCHESTRATION_TABLE_NAME = 'OrchestrationTable';
+ process.env.TASK_TABLE_NAME = 'TaskTable';
+ 
++import { handler as createTask } from '../../src/handlers/create-task';
+ import { handler as createGraph } from '../../src/handlers/create-task-graph';
+ import { handler as reconcile } from '../../src/handlers/orchestration-reconciler';
+ import { validateTaskGraphRequest } from '../../src/handlers/shared/create-task-graph-core';
+@@ -192,6 +193,14 @@ describe('POST /v1/task-graphs: request checks', () => {
+   });
+ });
+ 
++describe('routing', () => {
++  test('the create-task function serves /task-graphs (the route shares its Lambda)', async () => {
++    const res = await createTask({ ...apiEvent(chain), resource: '/task-graphs' } as APIGatewayProxyEvent);
++    expect(res.statusCode).toBe(201);
++    expect(JSON.parse(res.body).data.orchestration_id).toMatch(/^orch_/);
++  });
++});
++
+ describe('POST /v1/task-graphs: A then B', () => {
+   test('only A starts; B waits as blocked', async () => {
+     const res = await createGraph(apiEvent(chain));
+-- 
+2.43.0
+
